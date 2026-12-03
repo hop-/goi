@@ -1,0 +1,91 @@
+# Nightly heavy tests:
+#
+# - fuzz: every fuzz target of every package for FUZZ_TIME. Targets are
+#   discovered with "go test -list", so packages without one are skipped
+#   and new targets run without editing this file.
+# - stress: the whole suite repeated under the race detector.
+#
+# A failing job uploads what is needed to reproduce it (new fuzz corpus
+# entries) and fails the run.
+name: nightly
+
+on:
+  schedule:
+    - cron: "41 3 * * *" # 03:41 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # -eo pipefail
+
+env:
+  FUZZ_TIME: "5m"
+  STRESS_COUNT: "20"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: Fuzz every target
+        run: |
+          fail=0
+          found=0
+          for pkg in $(go list ./...); do
+            for target in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
+              found=$((found + 1))
+              echo "::group::$pkg $target"
+              if ! go test -run '^$' -fuzz "^${target}\$" -fuzztime "$FUZZ_TIME" "$pkg"; then
+                echo "::error::$target in $pkg failed; the failing input is in the fuzz-corpus artifact"
+                fail=1
+              fi
+              echo "::endgroup::"
+            done
+          done
+          echo "fuzz targets run: $found"
+          exit "$fail"
+
+      - name: Upload new fuzz corpus entries
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-corpus
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: warn
+          retention-days: 14
+
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: Stress loop
+        run: go test -race -count="$STRESS_COUNT" -timeout 80m ./...
