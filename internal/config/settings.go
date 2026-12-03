@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -88,14 +89,30 @@ func (s Setting) Default() string {
 // the flags gives flag > environment variable > default.
 func RegisterFlags(fs *pflag.FlagSet, c *Config, scope Scope) {
 	for _, s := range settings {
-		if s.Scope != scope {
-			continue
+		if s.Scope == scope {
+			s.register(fs, c)
 		}
-		v := s.value(c)
-		f := fs.VarPF(v, s.Flag, s.Short, s.Description+" (env "+s.Env+")")
-		if _, ok := v.(*boolFlag); ok {
-			f.NoOptDefVal = "true" // --tcp alone means --tcp=true
+	}
+}
+
+// RegisterFlagsFor adds the flags of the settings named by their
+// environment variables to fs, bound to c, like RegisterFlags. It panics on
+// an unknown name, a programming error.
+func RegisterFlagsFor(fs *pflag.FlagSet, c *Config, envs ...string) {
+	for _, env := range envs {
+		i := slices.IndexFunc(settings, func(s Setting) bool { return s.Env == env })
+		if i < 0 {
+			panic("config: unknown setting " + env)
 		}
+		settings[i].register(fs, c)
+	}
+}
+
+func (s Setting) register(fs *pflag.FlagSet, c *Config) {
+	v := s.value(c)
+	f := fs.VarPF(v, s.Flag, s.Short, s.Description+" (env "+s.Env+")")
+	if _, ok := v.(*boolFlag); ok {
+		f.NoOptDefVal = "true" // --tcp alone means --tcp=true
 	}
 }
 
