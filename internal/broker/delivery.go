@@ -150,6 +150,7 @@ func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start
 	var bytes int64
 	budget := b.opts.MaxFetchBytes
 	full := func(size int64) bool { return len(out) > 0 && bytes+size > budget }
+	expiredLeft := false // the byte budget stopped the expired pass
 
 	// Expired in-flight messages first, lowest offset first (R-3).
 	var expired []int64
@@ -183,6 +184,7 @@ func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start
 			case maxDeliver > 0 && p.DeliveryCount >= maxDeliver:
 				b.deadLetter(&change, m, group, ReasonMaxDeliver)
 			case full(m.Size()):
+				expiredLeft = true
 				break expiredLoop
 			default:
 				p.DeliveryCount++
@@ -194,8 +196,9 @@ func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start
 		}
 	}
 
-	// Then new messages from the group's cursor.
-	if len(out) < max && (len(out) == 0 || bytes < budget) {
+	// Then new messages from the group's cursor, only once no expired
+	// message is left behind (R-3).
+	if !expiredLeft && len(out) < max && (len(out) == 0 || bytes < budget) {
 		msgs, err := b.store.ReadRange(ctx, topic, g.NextOffset, max-len(out), budget-bytes)
 		if err != nil {
 			return nil, time.Time{}, err
@@ -262,12 +265,21 @@ func (b *Broker) dlqSettings() TopicSettings {
 	return s
 }
 
-// apply persists a change set unless it is empty.
+// apply persists a change set unless it is empty. Dead letters are
+// appends to the DLQ topic, so they wake fetches waiting on it (R-11).
+// The caller holds the source topic's lock; signalling takes only the
+// DLQ's notifier lock.
 func (b *Broker) apply(ctx context.Context, c GroupChange) error {
 	if c.NextOffset == 0 && len(c.Set) == 0 && len(c.Remove) == 0 && len(c.DeadLetters) == 0 {
 		return nil
 	}
-	return b.store.ApplyGroupChange(ctx, c)
+	if err := b.store.ApplyGroupChange(ctx, c); err != nil {
+		return err
+	}
+	if len(c.DeadLetters) > 0 {
+		b.topic(c.DLQTopic).signal()
+	}
+	return nil
 }
 
 // deadLetter adds m's dead-lettering to the change set: a copy in the DLQ
@@ -360,13 +372,21 @@ func (b *Broker) Nack(ctx context.Context, req NackRequest) (NackResult, error) 
 func (b *Broker) Extend(ctx context.Context, topic, group string, offsets []int64) (ExtendResult, error) {
 	const op = "extend"
 	var res ExtendResult
+	earlier := false
 	err := b.updatePending(ctx, op, topic, group, offsets, nil, func(c *GroupChange, off int64, p PendingEntry, ackWait time.Duration) {
-		p.Deadline = c.Now.Add(ackWait)
+		d := c.Now.Add(ackWait)
+		earlier = earlier || d.Before(p.Deadline)
+		p.Deadline = d
 		c.Set[off] = p
 		res.Extended = append(res.Extended, off)
 	}, &res.NotPending)
 	if err != nil {
 		return ExtendResult{}, err
+	}
+	if earlier {
+		// A lowered ack_wait moved a deadline earlier: waiting fetches
+		// re-arm their expiry timers.
+		b.topic(topic).signal()
 	}
 	return res, nil
 }
