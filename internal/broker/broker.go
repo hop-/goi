@@ -153,6 +153,14 @@ func (b *Broker) topic(name string) *topicState {
 	return ts
 }
 
+// signal wakes every fetch waiting on the topic.
+func (ts *topicState) signal() {
+	ts.nmu.Lock()
+	defer ts.nmu.Unlock()
+	close(ts.notify)
+	ts.notify = make(chan struct{})
+}
+
 // validateSettings checks topic settings against the R-19 bounds.
 func validateSettings(s TopicSettings) error {
 	var errs []error
