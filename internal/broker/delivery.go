@@ -91,7 +91,7 @@ func (b *Broker) Fetch(ctx context.Context, req FetchRequest) ([]Delivery, error
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	out, _, err := b.fetchOnce(ctx, req.Topic, req.Group, req.Start, max)
+	out, err := b.fetchWait(ctx, req, max, min(req.Wait, MaxWait))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
