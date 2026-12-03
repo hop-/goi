@@ -28,10 +28,12 @@ type QUICListener struct {
 	handler ConnHandler
 	log     *slog.Logger
 
-	mu    sync.Mutex // guards ln
-	ln    *quic.Listener
-	conns connSet
-	once  sync.Once
+	mu     sync.Mutex // guards udp, tr, ln and closed
+	udp    *net.UDPConn
+	tr     *quic.Transport
+	ln     *quic.Listener
+	closed bool
+	conns  connSet
 }
 
 // NewQUICListener returns a listener for addr ("host:port", UDP). tlsConf
@@ -55,15 +57,27 @@ func NewQUICListener(addr string, tlsConf *tls.Config, idleTimeout time.Duration
 // Transport returns "quic".
 func (l *QUICListener) Transport() string { return TransportQUIC }
 
-// Listen binds the UDP address.
-func (l *QUICListener) Listen(context.Context) error {
-	ln, err := quic.ListenAddr(l.addr, l.tls, l.quic)
+// Listen binds the UDP address. It fails after Close. The listener owns
+// the UDP socket and the QUIC transport, so Close releases the port
+// before it returns.
+func (l *QUICListener) Listen(ctx context.Context) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return fmt.Errorf("quic listener: %w", net.ErrClosed)
+	}
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(ctx, "udp", l.addr)
 	if err != nil {
 		return fmt.Errorf("quic listener: %w", err)
 	}
-	l.mu.Lock()
-	l.ln = ln
-	l.mu.Unlock()
+	udp := pc.(*net.UDPConn)
+	tr := &quic.Transport{Conn: udp}
+	ln, err := tr.Listen(l.tls, l.quic)
+	if err != nil {
+		return errors.Join(fmt.Errorf("quic listener: %w", err), tr.Close(), udp.Close())
+	}
+	l.udp, l.tr, l.ln = udp, tr, ln
 	return nil
 }
 
@@ -82,16 +96,20 @@ func (l *QUICListener) listener() *quic.Listener {
 	return l.ln
 }
 
-// Close closes the bound listener. It is safe to call more than once and
-// after Serve.
+// Close closes the listener, the QUIC transport (ending any connection
+// still open without a CONNECTION_CLOSE) and the UDP socket; a later Listen
+// fails. It is safe to call more than once, before Listen, and after Serve.
 func (l *QUICListener) Close() error {
-	var err error
-	l.once.Do(func() {
-		if ln := l.listener(); ln != nil {
-			err = ln.Close()
-		}
-	})
-	return err
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	if l.ln == nil {
+		return nil
+	}
+	return errors.Join(l.ln.Close(), l.tr.Close(), l.udp.Close())
 }
 
 // Serve accepts connections until ctx ends, then closes the listener and
@@ -103,15 +121,17 @@ func (l *QUICListener) Serve(ctx context.Context) error {
 		return errors.New("quic listener: Serve before Listen")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(ctx, func() {
-		// Unblocks Accept; the listener is going away on purpose.
-		_ = l.Close()
+	// Tear down synchronously, so Serve returns only after every
+	// connection is closed (with CONNECTION_CLOSE, before the transport
+	// goes), the UDP socket is released, and the handlers have returned.
+	defer func() {
+		cancel()
 		l.conns.closeAll()
-	})
-	defer stop()
-	defer l.conns.wg.Wait()
-	defer cancel() // runs first: close everything before waiting
+		// The listener may already be closed by the caller; a close error
+		// here has no one to report to.
+		_ = l.Close()
+		l.conns.wg.Wait()
+	}()
 
 	var backoff time.Duration
 	for {

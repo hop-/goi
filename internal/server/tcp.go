@@ -20,10 +20,10 @@ type TCPListener struct {
 	handler ConnHandler
 	log     *slog.Logger
 
-	mu    sync.Mutex // guards ln
-	ln    net.Listener
-	conns connSet
-	once  sync.Once
+	mu     sync.Mutex // guards ln and closed
+	ln     net.Listener
+	closed bool
+	conns  connSet
 }
 
 // NewTCPListener returns a listener for addr ("host:port"). tlsConf nil
@@ -43,8 +43,13 @@ func (l *TCPListener) Transport() string {
 	return TransportTCP
 }
 
-// Listen binds the address.
+// Listen binds the address. It fails after Close.
 func (l *TCPListener) Listen(ctx context.Context) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return fmt.Errorf("%s listener: %w", l.Transport(), net.ErrClosed)
+	}
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", l.addr)
 	if err != nil {
@@ -53,9 +58,7 @@ func (l *TCPListener) Listen(ctx context.Context) error {
 	if l.tls != nil {
 		ln = tls.NewListener(ln, l.tls)
 	}
-	l.mu.Lock()
 	l.ln = ln
-	l.mu.Unlock()
 	return nil
 }
 
@@ -74,16 +77,19 @@ func (l *TCPListener) listener() net.Listener {
 	return l.ln
 }
 
-// Close closes the bound listener. It is safe to call more than once and
-// after Serve.
+// Close closes the bound listener; a later Listen fails. It is safe to
+// call more than once, before Listen, and after Serve.
 func (l *TCPListener) Close() error {
-	var err error
-	l.once.Do(func() {
-		if ln := l.listener(); ln != nil {
-			err = ln.Close()
-		}
-	})
-	return err
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	if l.ln == nil {
+		return nil
+	}
+	return l.ln.Close()
 }
 
 // Serve accepts connections until ctx ends, then closes the listener and
@@ -95,15 +101,19 @@ func (l *TCPListener) Serve(ctx context.Context) error {
 		return errors.New("tcp listener: Serve before Listen")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(ctx, func() {
-		// Unblocks Accept; the error is the expected "use of closed".
-		_ = l.Close()
-		l.conns.closeAll()
-	})
+	// Accept doesn't take a context: closing the listener unblocks it.
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
-	defer l.conns.wg.Wait()
-	defer cancel() // runs first: close everything before waiting
+	// Tear down synchronously, so Serve returns only after the listener
+	// and every connection are closed and their handlers have returned.
+	defer func() {
+		cancel()
+		l.conns.closeAll()
+		// The listener may already be closed (by ctx or the caller); a
+		// close error here has no one to report to.
+		_ = l.Close()
+		l.conns.wg.Wait()
+	}()
 
 	transport := l.Transport()
 	var backoff time.Duration
