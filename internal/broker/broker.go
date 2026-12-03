@@ -68,13 +68,18 @@ type Broker struct {
 	log   *slog.Logger
 
 	mu     sync.Mutex
-	topics map[string]*topicState
+	topics map[string]*topicState // only topics some call is using
 }
 
 // topicState is the broker's in-memory companion of a topic: the lock
 // that serializes its group-state changes and the notifier that wakes
-// waiting fetches.
+// waiting fetches. It is reference-counted: it exists in Broker.topics
+// only while a call holds it (a lock holder or a waiting fetch), so the
+// map stays bounded by the calls in progress, whatever names clients
+// send, and a deleted topic leaves nothing behind.
 type topicState struct {
+	refs int // guarded by Broker.mu
+
 	mu sync.Mutex // serializes group-state changes of the topic
 
 	nmu    sync.Mutex
@@ -139,10 +144,9 @@ func (b *Broker) now() time.Time {
 	return time.UnixMilli(b.clock.Now().UnixMilli())
 }
 
-// topic returns the in-memory state of a topic, creating it on first use.
-// Entries are never removed: a deleted topic's lock stays valid for
-// callers that still hold it.
-func (b *Broker) topic(name string) *topicState {
+// acquire returns the state of a topic, creating it when no call holds
+// it, and takes a reference. Every acquire needs one release.
+func (b *Broker) acquire(name string) *topicState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ts, ok := b.topics[name]
@@ -150,7 +154,41 @@ func (b *Broker) topic(name string) *topicState {
 		ts = &topicState{notify: make(chan struct{})}
 		b.topics[name] = ts
 	}
+	ts.refs++
 	return ts
+}
+
+// release drops a reference taken by acquire and forgets the state when
+// it was the last one.
+func (b *Broker) release(name string, ts *topicState) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ts.refs--
+	if ts.refs == 0 {
+		delete(b.topics, name)
+	}
+}
+
+// lockTopic takes a topic's lock, which serializes its group-state
+// changes, and returns the function that unlocks it.
+func (b *Broker) lockTopic(name string) (unlock func()) {
+	ts := b.acquire(name)
+	ts.mu.Lock()
+	return func() {
+		ts.mu.Unlock()
+		b.release(name, ts)
+	}
+}
+
+// signal wakes every fetch waiting on a topic. A topic no call holds has
+// no waiters, so there is nothing to wake and nothing is created.
+func (b *Broker) signal(name string) {
+	b.mu.Lock()
+	ts := b.topics[name]
+	b.mu.Unlock()
+	if ts != nil {
+		ts.signal()
+	}
 }
 
 // signal wakes every fetch waiting on the topic.

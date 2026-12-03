@@ -43,9 +43,8 @@ func (b *Broker) UpdateTopic(ctx context.Context, name string, upd SettingsUpdat
 	if IsDLQ(name) && upd.MaxDeliver != nil && *upd.MaxDeliver != 0 {
 		return TopicInfo{}, fmt.Errorf("%s: topic %q: %w: a dead-letter topic's max_deliver is always 0", op, name, ErrInvalidArgument)
 	}
-	ts := b.topic(name)
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	unlock := b.lockTopic(name)
+	defer unlock()
 	info, err := b.store.GetTopic(ctx, name)
 	if err != nil {
 		return TopicInfo{}, fmt.Errorf("%s: %w", op, err)
@@ -104,14 +103,13 @@ func (b *Broker) adminTopic(ctx context.Context, op, name string, f func() error
 	if err := ValidateName("topic", name); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	ts := b.topic(name)
-	ts.mu.Lock()
+	unlock := b.lockTopic(name)
 	err := f()
-	ts.mu.Unlock()
+	unlock()
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	ts.signal()
+	b.signal(name)
 	return nil
 }
 
@@ -127,14 +125,13 @@ func (b *Broker) ResetGroup(ctx context.Context, topic, group string, target Res
 	if err := validateNames(topic, group); err != nil {
 		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
-	ts := b.topic(topic)
-	ts.mu.Lock()
+	unlock := b.lockTopic(topic)
 	g, err := b.store.ResetGroup(ctx, topic, group, target, b.now())
-	ts.mu.Unlock()
+	unlock()
 	if err != nil {
 		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
-	ts.signal() // a reset can make messages available to waiting fetches
+	b.signal(topic) // a reset can make messages available to waiting fetches
 	return g.Info(), nil
 }
 
@@ -147,9 +144,8 @@ func (b *Broker) DeleteGroup(ctx context.Context, topic, group string) error {
 	if err := validateNames(topic, group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	ts := b.topic(topic)
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	unlock := b.lockTopic(topic)
+	defer unlock()
 	if err := b.store.DeleteGroup(ctx, topic, group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
@@ -163,11 +159,11 @@ func validateNames(topic, group string) error {
 	return ValidateName("group", group)
 }
 
-// ReplayDLQ moves up to max of the oldest messages of <topic>.dlq back to
+// ReplayDLQ moves up to limit of the oldest messages of <topic>.dlq back to
 // topic as new messages, with the original headers restored (goi-dlq-*
-// dropped) and goi-replayed-from added, in one store call (R-16). max 0
+// dropped) and goi-replayed-from added, in one store call (R-16). limit 0
 // means MaxFetchMessages. It returns the number of messages moved.
-func (b *Broker) ReplayDLQ(ctx context.Context, topic string, max int) (int, error) {
+func (b *Broker) ReplayDLQ(ctx context.Context, topic string, limit int) (int, error) {
 	const op = "replay dlq"
 	if err := b.authorize(ctx, op, ActionAdmin, Resource{Topic: topic}); err != nil {
 		return 0, err
@@ -175,28 +171,27 @@ func (b *Broker) ReplayDLQ(ctx context.Context, topic string, max int) (int, err
 	if err := validateCreatable(topic); err != nil {
 		return 0, fmt.Errorf("%s: %w", op, err)
 	}
-	if max == 0 {
-		max = MaxFetchMessages
+	if limit == 0 {
+		limit = MaxFetchMessages
 	}
-	if max < 1 || max > MaxFetchMessages {
-		return 0, fmt.Errorf("%s: %w: max %d must be 1-%d", op, ErrInvalidArgument, max, MaxFetchMessages)
+	if limit < 1 || limit > MaxFetchMessages {
+		return 0, fmt.Errorf("%s: %w: max %d must be 1-%d", op, ErrInvalidArgument, limit, MaxFetchMessages)
 	}
 	dlq := DLQName(topic)
 	// Lock order: the topic, then its DLQ. Nothing else holds two topic
 	// locks, so this can't deadlock.
-	ts, dts := b.topic(topic), b.topic(dlq)
-	ts.mu.Lock()
-	dts.mu.Lock()
-	offsets, err := b.store.ReplayDLQ(ctx, dlq, topic, max, b.now(), func(m Message) NewMessage {
+	unlock := b.lockTopic(topic)
+	unlockDLQ := b.lockTopic(dlq)
+	offsets, err := b.store.ReplayDLQ(ctx, dlq, topic, limit, b.now(), func(m Message) NewMessage {
 		return replayed(dlq, m)
 	})
-	dts.mu.Unlock()
-	ts.mu.Unlock()
+	unlockDLQ()
+	unlock()
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", op, err)
 	}
 	if len(offsets) > 0 {
-		ts.signal()
+		b.signal(topic)
 	}
 	return len(offsets), nil
 }
@@ -215,11 +210,11 @@ func replayed(dlq string, m Message) NewMessage {
 
 // --- read views ---
 
-// Peek returns up to max messages of a topic from offset from (0: the
-// earliest) without touching any group (spec §4.4). max is 1–1,000 (0
+// Peek returns up to limit messages of a topic from offset from (0: the
+// earliest) without touching any group (spec §4.4). limit is 1–1,000 (0
 // means 1), and the result stops at MaxFetchBytes with at least one
 // message (R-21).
-func (b *Broker) Peek(ctx context.Context, topic string, from int64, max int) ([]Message, error) {
+func (b *Broker) Peek(ctx context.Context, topic string, from int64, limit int) ([]Message, error) {
 	const op = "peek"
 	if err := b.authorize(ctx, op, ActionRead, Resource{Topic: topic}); err != nil {
 		return nil, err
@@ -227,16 +222,16 @@ func (b *Broker) Peek(ctx context.Context, topic string, from int64, max int) ([
 	if err := ValidateName("topic", topic); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	if max == 0 {
-		max = 1
+	if limit == 0 {
+		limit = 1
 	}
-	if max < 1 || max > MaxFetchMessages {
-		return nil, fmt.Errorf("%s: %w: max %d must be 1-%d", op, ErrInvalidArgument, max, MaxFetchMessages)
+	if limit < 1 || limit > MaxFetchMessages {
+		return nil, fmt.Errorf("%s: %w: max %d must be 1-%d", op, ErrInvalidArgument, limit, MaxFetchMessages)
 	}
 	if from < 0 {
 		return nil, fmt.Errorf("%s: %w: from_offset %d must not be negative", op, ErrInvalidArgument, from)
 	}
-	msgs, err := b.store.ReadRange(ctx, topic, from, max, b.opts.MaxFetchBytes)
+	msgs, err := b.store.ReadRange(ctx, topic, from, limit, b.opts.MaxFetchBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}

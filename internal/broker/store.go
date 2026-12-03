@@ -33,11 +33,11 @@ type Store interface {
 	// Append appends msgs to a topic with published_at = now and returns
 	// their offsets, consecutive from the topic's next offset.
 	Append(ctx context.Context, topic string, msgs []NewMessage, now time.Time) ([]int64, error)
-	// ReadRange returns up to max messages with offset >= from in offset
+	// ReadRange returns up to limit messages with offset >= from in offset
 	// order, stopping before the total Size would exceed maxBytes but
 	// always returning at least one message when one exists. maxBytes <= 0
 	// means no byte bound.
-	ReadRange(ctx context.Context, topic string, from int64, max int, maxBytes int64) ([]Message, error)
+	ReadRange(ctx context.Context, topic string, from int64, limit int, maxBytes int64) ([]Message, error)
 	// ReadMessages returns the messages at offsets that still exist, in
 	// offset order; missing offsets are skipped.
 	ReadMessages(ctx context.Context, topic string, offsets []int64) ([]Message, error)
@@ -73,12 +73,12 @@ type Store interface {
 	// PurgeTopic deletes every message of a topic and resets every group
 	// to the topic's next offset with no pending entries (R-14).
 	PurgeTopic(ctx context.Context, topic string) error
-	// ReplayDLQ moves up to max of the oldest messages of the topic dlq to
+	// ReplayDLQ moves up to limit of the oldest messages of the topic dlq to
 	// topic, appending rewrite(m) for each with published_at = now and
 	// deleting them from dlq (dropping the dlq groups' pending entries for
 	// them and moving those groups' next offsets as retention does), in
 	// one transaction (R-16). It returns the new offsets in topic.
-	ReplayDLQ(ctx context.Context, dlq, topic string, max int, now time.Time, rewrite func(Message) NewMessage) ([]int64, error)
+	ReplayDLQ(ctx context.Context, dlq, topic string, limit int, now time.Time, rewrite func(Message) NewMessage) ([]int64, error)
 
 	// Close releases the store.
 	Close() error

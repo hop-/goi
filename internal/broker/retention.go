@@ -44,9 +44,8 @@ func (b *Broker) retain(ctx context.Context) {
 }
 
 func (b *Broker) retainTopic(ctx context.Context, info TopicInfo) {
-	ts := b.topic(info.Name)
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	unlock := b.lockTopic(info.Name)
+	defer unlock()
 	var olderThan time.Time // zero: no age limit
 	if info.Settings.MaxAge > 0 {
 		olderThan = b.now().Add(-info.Settings.MaxAge)

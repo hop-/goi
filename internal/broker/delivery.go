@@ -31,7 +31,7 @@ func (b *Broker) Publish(ctx context.Context, topic string, msgs []NewMessage) (
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	b.topic(topic).signal()
+	b.signal(topic)
 	return offsets, nil
 }
 
@@ -87,11 +87,11 @@ func (b *Broker) Fetch(ctx context.Context, req FetchRequest) ([]Delivery, error
 	if err := b.authorize(ctx, op, ActionConsume, Resource{Topic: req.Topic, Group: req.Group}); err != nil {
 		return nil, err
 	}
-	max, err := checkFetch(req)
+	limit, err := checkFetch(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	out, err := b.fetchWait(ctx, req, max, min(req.Wait, MaxWait))
+	out, err := b.fetchWait(ctx, req, limit, min(req.Wait, MaxWait))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -106,11 +106,11 @@ func checkFetch(req FetchRequest) (int, error) {
 	if err := ValidateName("group", req.Group); err != nil {
 		return 0, err
 	}
-	max := req.Max
-	if max == 0 {
-		max = 1
+	limit := req.Max
+	if limit == 0 {
+		limit = 1
 	}
-	if max < 1 || max > MaxFetchMessages {
+	if limit < 1 || limit > MaxFetchMessages {
 		return 0, fmt.Errorf("%w: max %d must be 1-%d", ErrInvalidArgument, req.Max, MaxFetchMessages)
 	}
 	if req.Wait < 0 {
@@ -119,17 +119,16 @@ func checkFetch(req FetchRequest) (int, error) {
 	if req.Start != StartEarliest && req.Start != StartLatest {
 		return 0, fmt.Errorf("%w: unknown start %d", ErrInvalidArgument, req.Start)
 	}
-	return max, nil
+	return limit, nil
 }
 
 // fetchOnce runs one fetch attempt under the topic lock and persists its
 // changes in one store call. It also returns the group's earliest pending
 // deadline after the fetch (zero when nothing is pending), the next time
 // an expiry could make a message available.
-func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start, max int) ([]Delivery, time.Time, error) {
-	ts := b.topic(topic)
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start, limit int) ([]Delivery, time.Time, error) {
+	unlock := b.lockTopic(topic)
+	defer unlock()
 
 	info, err := b.store.GetTopic(ctx, topic)
 	if err != nil {
@@ -171,7 +170,7 @@ func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start
 		}
 	expiredLoop:
 		for _, off := range expired {
-			if len(out) >= max {
+			if len(out) >= limit {
 				break
 			}
 			m, ok := byOffset[off]
@@ -198,8 +197,8 @@ func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start
 
 	// Then new messages from the group's cursor, only once no expired
 	// message is left behind (R-3).
-	if !expiredLeft && len(out) < max && (len(out) == 0 || bytes < budget) {
-		msgs, err := b.store.ReadRange(ctx, topic, g.NextOffset, max-len(out), budget-bytes)
+	if !expiredLeft && len(out) < limit && (len(out) == 0 || bytes < budget) {
+		msgs, err := b.store.ReadRange(ctx, topic, g.NextOffset, limit-len(out), budget-bytes)
 		if err != nil {
 			return nil, time.Time{}, err
 		}
@@ -226,21 +225,25 @@ func delivery(topic string, m Message, p PendingEntry) Delivery {
 }
 
 // earliestDeadline returns the earliest deadline of pending after change,
-// or the zero time when nothing is pending.
+// or the zero time when nothing is pending, in one pass over each.
 func earliestDeadline(pending map[int64]PendingEntry, change GroupChange) time.Time {
-	after := maps.Clone(pending)
-	if after == nil {
-		after = map[int64]PendingEntry{}
-	}
-	maps.Copy(after, change.Set)
+	removed := make(map[int64]struct{}, len(change.Remove))
 	for _, off := range change.Remove {
-		delete(after, off)
+		removed[off] = struct{}{}
 	}
 	var earliest time.Time
-	for _, p := range after {
-		if earliest.IsZero() || p.Deadline.Before(earliest) {
-			earliest = p.Deadline
+	consider := func(off int64, d time.Time) {
+		if _, gone := removed[off]; !gone && (earliest.IsZero() || d.Before(earliest)) {
+			earliest = d
 		}
+	}
+	for off, p := range pending {
+		if _, replaced := change.Set[off]; !replaced {
+			consider(off, p.Deadline)
+		}
+	}
+	for off, p := range change.Set {
+		consider(off, p.Deadline)
 	}
 	return earliest
 }
@@ -277,7 +280,7 @@ func (b *Broker) apply(ctx context.Context, c GroupChange) error {
 		return err
 	}
 	if len(c.DeadLetters) > 0 {
-		b.topic(c.DLQTopic).signal()
+		b.signal(c.DLQTopic)
 	}
 	return nil
 }
@@ -362,7 +365,7 @@ func (b *Broker) Nack(ctx context.Context, req NackRequest) (NackResult, error) 
 	slices.Sort(res.Nacked)
 	slices.Sort(res.NotPending)
 	if len(res.Nacked) > 0 && !req.DeadLetter {
-		b.topic(req.Topic).signal() // a nack may make messages available now
+		b.signal(req.Topic) // a nack may make messages available now
 	}
 	return res, nil
 }
@@ -386,7 +389,7 @@ func (b *Broker) Extend(ctx context.Context, topic, group string, offsets []int6
 	if earlier {
 		// A lowered ack_wait moved a deadline earlier: waiting fetches
 		// re-arm their expiry timers.
-		b.topic(topic).signal()
+		b.signal(topic)
 	}
 	return res, nil
 }
@@ -420,9 +423,8 @@ func (b *Broker) updatePending(
 	if len(offsets) > MaxFetchMessages {
 		return fmt.Errorf("%s: %w: %d offsets; the limit is %d", op, ErrLimitExceeded, len(offsets), MaxFetchMessages)
 	}
-	ts := b.topic(topic)
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	unlock := b.lockTopic(topic)
+	defer unlock()
 
 	info, err := b.store.GetTopic(ctx, topic)
 	if err != nil {

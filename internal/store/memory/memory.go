@@ -223,7 +223,7 @@ func (s *Store) Append(ctx context.Context, name string, msgs []broker.NewMessag
 }
 
 // ReadRange implements broker.Store.
-func (s *Store) ReadRange(ctx context.Context, name string, from int64, max int, maxBytes int64) ([]broker.Message, error) {
+func (s *Store) ReadRange(ctx context.Context, name string, from int64, limit int, maxBytes int64) ([]broker.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(ctx); err != nil {
@@ -235,7 +235,7 @@ func (s *Store) ReadRange(ctx context.Context, name string, from int64, max int,
 	}
 	var out []broker.Message
 	var size int64
-	for i := t.index(from); i < len(t.messages) && len(out) < max; i++ {
+	for i := t.index(from); i < len(t.messages) && len(out) < limit; i++ {
 		m := t.messages[i]
 		if maxBytes > 0 && len(out) > 0 && size+m.Size() > maxBytes {
 			break
@@ -530,7 +530,7 @@ func (s *Store) PurgeTopic(ctx context.Context, name string) error {
 }
 
 // ReplayDLQ implements broker.Store.
-func (s *Store) ReplayDLQ(ctx context.Context, dlqName, name string, max int, now time.Time, rewrite func(broker.Message) broker.NewMessage) ([]int64, error) {
+func (s *Store) ReplayDLQ(ctx context.Context, dlqName, name string, limit int, now time.Time, rewrite func(broker.Message) broker.NewMessage) ([]int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(ctx); err != nil {
@@ -547,7 +547,7 @@ func (s *Store) ReplayDLQ(ctx context.Context, dlqName, name string, max int, no
 	if err != nil {
 		return nil, err
 	}
-	n := min(max, len(dlq.messages))
+	n := min(limit, len(dlq.messages))
 	if n <= 0 {
 		return nil, nil
 	}
