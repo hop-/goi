@@ -68,11 +68,11 @@ func TestR3FetchOrder(t *testing.T) {
 		e.fetch(t, "t", "g", 3)
 		ctx := context.Background()
 		// Offset 3 becomes eligible before offset 1.
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{3}}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(3)}); err != nil {
 			t.Fatal(err)
 		}
 		e.clk.Advance(time.Second)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1)}); err != nil {
 			t.Fatal(err)
 		}
 		eqOffsets(t, "redelivery", offsets(e.fetch(t, "t", "g", 10)), []int64{1, 3})
@@ -137,6 +137,35 @@ func TestR4DeadlineAndDeliveryCount(t *testing.T) {
 	}
 }
 
+// R-5 (revised 2026-12-04, D12, F-023): consumer A's late ack for its
+// expired attempt doesn't acknowledge the redelivery to consumer B; B's
+// ack for the current attempt still works.
+func TestR5LateAckAfterRedelivery(t *testing.T) {
+	e := newEnv(t)
+	e.publish(t, "t", "1")
+	a := e.fetch(t, "t", "g", 1) // consumer A, attempt 1
+	e.clk.Advance(10 * time.Second)
+	b := e.fetch(t, "t", "g", 1) // expired: redelivered to consumer B, attempt 2
+	if len(a) != 1 || len(b) != 1 || b[0].DeliveryCount != 2 {
+		t.Fatalf("deliveries: A %+v, B %+v", a, b)
+	}
+	ctx := context.Background()
+	late, err := e.b.Ack(ctx, "t", "g", []broker.AckItem{{Offset: 1, DeliveryCount: a[0].DeliveryCount}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqOffsets(t, "late ack: acked", late.Acked, nil)
+	eqOffsets(t, "late ack: not_pending", late.NotPending, []int64{1})
+	if st := e.groupStats(t, "t", "g"); st.Pending != 1 {
+		t.Fatalf("late ack changed pending: %+v", st)
+	}
+	res, err := e.b.Ack(ctx, "t", "g", []broker.AckItem{{Offset: 1, DeliveryCount: b[0].DeliveryCount}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eqOffsets(t, "current ack: acked", res.Acked, []int64{1})
+}
+
 // R-5: ack removes offsets from pending; others are reported not_pending.
 func TestR5Ack(t *testing.T) {
 	e := newEnv(t)
@@ -170,7 +199,7 @@ func TestR5Ack(t *testing.T) {
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := e.b.Ack(ctx, tc.topic, tc.group, tc.offs)
+				_, err := e.b.Ack(ctx, tc.topic, tc.group, broker.AnyAttempt(tc.offs...))
 				wantCode(t, "Ack", err, tc.want)
 			})
 		}
@@ -180,7 +209,7 @@ func TestR5Ack(t *testing.T) {
 		for i := range offs {
 			offs[i] = int64(1000 + i)
 		}
-		res, err := e.b.Ack(ctx, "t", "g", offs)
+		res, err := e.b.Ack(ctx, "t", "g", broker.AnyAttempt(offs...))
 		if err != nil || len(res.NotPending) != broker.MaxFetchMessages {
 			t.Errorf("Ack 1000: %d not_pending, %v", len(res.NotPending), err)
 		}
@@ -195,7 +224,7 @@ func TestR6Nack(t *testing.T) {
 		e := newEnv(t)
 		e.publish(t, "t", "1", "2")
 		e.fetch(t, "t", "g", 2)
-		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{2, 1, 5, 2}})
+		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(2, 1, 5, 2)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,7 +240,7 @@ func TestR6Nack(t *testing.T) {
 		e := newEnv(t)
 		e.publish(t, "t", "1")
 		e.fetch(t, "t", "g", 1)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, Delay: 3 * time.Second}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), Delay: 3 * time.Second}); err != nil {
 			t.Fatal(err)
 		}
 		e.clk.Advance(3*time.Second - time.Millisecond)
@@ -223,7 +252,7 @@ func TestR6Nack(t *testing.T) {
 		e := newEnv(t)
 		e.publish(t, "t", "1", "2")
 		e.fetch(t, "t", "g", 2)
-		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{2, 7}, DeadLetter: true})
+		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(2, 7), DeadLetter: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,7 +281,7 @@ func TestR6Nack(t *testing.T) {
 		// there: nothing is left to dead-letter, so they are dropped and
 		// reported not_pending.
 		e.store.hideMessages.Store(true)
-		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1, 2}, DeadLetter: true})
+		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1, 2), DeadLetter: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,7 +298,7 @@ func TestR6Nack(t *testing.T) {
 		e := newEnv(t)
 		e.publish(t, "t", "1")
 		e.fetch(t, "t", "g", 1)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, DeadLetter: true}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true}); err != nil {
 			t.Fatal(err)
 		}
 		e.fetch(t, "t.dlq", "d", 1)
@@ -279,8 +308,8 @@ func TestR6Nack(t *testing.T) {
 			want error
 		}{
 			{"negative delay", broker.NackRequest{Topic: "t", Group: "g", Delay: -time.Second}, broker.ErrInvalidArgument},
-			{"dead_letter on a dlq", broker.NackRequest{Topic: "t.dlq", Group: "d", Offsets: []int64{1}, DeadLetter: true}, broker.ErrInvalidArgument},
-			{"missing group", broker.NackRequest{Topic: "t", Group: "x", Offsets: []int64{1}}, broker.ErrNotFound},
+			{"dead_letter on a dlq", broker.NackRequest{Topic: "t.dlq", Group: "d", Items: broker.AnyAttempt(1), DeadLetter: true}, broker.ErrInvalidArgument},
+			{"missing group", broker.NackRequest{Topic: "t", Group: "x", Items: broker.AnyAttempt(1)}, broker.ErrNotFound},
 			{"bad name", broker.NackRequest{Topic: "t!", Group: "g"}, broker.ErrInvalidName},
 		}
 		for _, tc := range tests {
@@ -290,7 +319,7 @@ func TestR6Nack(t *testing.T) {
 			})
 		}
 		// A plain nack on a DLQ topic is fine.
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t.dlq", Group: "d", Offsets: []int64{1}}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t.dlq", Group: "d", Items: broker.AnyAttempt(1)}); err != nil {
 			t.Errorf("plain nack on a dlq: %v", err)
 		}
 	})
@@ -304,7 +333,7 @@ func TestR7Extend(t *testing.T) {
 	e.publish(t, "t", "1", "2")
 	e.fetch(t, "t", "g", 1)
 	e.clk.Advance(8 * time.Second)
-	res, err := e.b.Extend(ctx, "t", "g", []int64{1, 2, 1})
+	res, err := e.b.Extend(ctx, "t", "g", broker.AnyAttempt(1, 2, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +352,7 @@ func TestR7Extend(t *testing.T) {
 		t.Fatalf("after the new deadline: %+v, want offset 1 with delivery_count 2", ds)
 	}
 
-	_, err = e.b.Extend(ctx, "t", "nope", []int64{1})
+	_, err = e.b.Extend(ctx, "t", "nope", broker.AnyAttempt(1))
 	wantCode(t, "Extend on a missing group", err, broker.ErrNotFound)
 }
 
@@ -437,7 +466,7 @@ func TestR8NoDeadLetterWhenUnlimited(t *testing.T) {
 		e.createTopic(t, "t", broker.SettingsUpdate{MaxDeliver: ptr(1)})
 		e.publish(t, "t", "x")
 		e.fetch(t, "t", "g", 1)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, DeadLetter: true}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true}); err != nil {
 			t.Fatal(err)
 		}
 		// Even if someone forces max_deliver on the DLQ topic in the store,
@@ -522,7 +551,7 @@ func TestR12CommittedBeforeReturn(t *testing.T) {
 	if g, _ := e.mem.GetGroup(ctx, "t", "g"); len(g.Pending) != 1 {
 		t.Errorf("store after ack: pending %v", g.Pending)
 	}
-	if _, err := e.b.Extend(ctx, "t", "g", []int64{2}); err != nil {
+	if _, err := e.b.Extend(ctx, "t", "g", broker.AnyAttempt(2)); err != nil {
 		t.Fatal(err)
 	}
 

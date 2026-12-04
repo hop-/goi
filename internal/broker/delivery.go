@@ -298,12 +298,16 @@ func (b *Broker) deadLetter(c *GroupChange, m Message, group, reason string) {
 	c.Remove = append(c.Remove, m.Offset)
 }
 
-// Ack removes offsets from the group's in-flight messages (R-5). Offsets
-// that are not in flight are reported in NotPending, not as an error.
-func (b *Broker) Ack(ctx context.Context, topic, group string, offsets []int64) (AckResult, error) {
+// Ack removes the matching items from the group's in-flight messages
+// (R-5). An item matches when its offset is in flight and its
+// DeliveryCount is 0 (any attempt) or the offset's current attempt. Items
+// that don't match, such as a late ack for an earlier attempt of a
+// redelivered message, are reported in NotPending, not as an error, and
+// leave the pending entry untouched.
+func (b *Broker) Ack(ctx context.Context, topic, group string, items []AckItem) (AckResult, error) {
 	const op = "ack"
 	var res AckResult
-	err := b.updatePending(ctx, op, topic, group, offsets, nil, func(c *GroupChange, off int64, _ PendingEntry, _ time.Duration) {
+	err := b.updatePending(ctx, op, topic, group, items, nil, func(c *GroupChange, off int64, _ PendingEntry, _ time.Duration) {
 		c.Remove = append(c.Remove, off)
 		res.Acked = append(res.Acked, off)
 	}, &res.NotPending)
@@ -313,9 +317,9 @@ func (b *Broker) Ack(ctx context.Context, topic, group string, offsets []int64) 
 	return res, nil
 }
 
-// Nack makes in-flight offsets eligible for redelivery after req.Delay
-// (R-6), or dead-letters them at once with req.DeadLetter (R-8). Offsets
-// that are not in flight are reported in NotPending.
+// Nack makes the matching in-flight items (R-5's matching rule) eligible
+// for redelivery after req.Delay (R-6), or dead-letters them at once with
+// req.DeadLetter (R-8). Items that don't match are reported in NotPending.
 func (b *Broker) Nack(ctx context.Context, req NackRequest) (NackResult, error) {
 	const op = "nack"
 	check := func() error {
@@ -329,7 +333,7 @@ func (b *Broker) Nack(ctx context.Context, req NackRequest) (NackResult, error) 
 	}
 	var res NackResult
 	var dead []int64
-	err := b.updatePending(ctx, op, req.Topic, req.Group, req.Offsets, check, func(c *GroupChange, off int64, p PendingEntry, _ time.Duration) {
+	err := b.updatePending(ctx, op, req.Topic, req.Group, req.Items, check, func(c *GroupChange, off int64, p PendingEntry, _ time.Duration) {
 		if req.DeadLetter {
 			dead = append(dead, off)
 			return
@@ -370,13 +374,14 @@ func (b *Broker) Nack(ctx context.Context, req NackRequest) (NackResult, error) 
 	return res, nil
 }
 
-// Extend resets the deadline of in-flight offsets to now + ack_wait
-// without changing their delivery count (R-7).
-func (b *Broker) Extend(ctx context.Context, topic, group string, offsets []int64) (ExtendResult, error) {
+// Extend resets the deadline of the matching in-flight items (R-5's
+// matching rule) to now + ack_wait without changing their delivery count
+// (R-7). Items that don't match are reported in NotPending.
+func (b *Broker) Extend(ctx context.Context, topic, group string, items []AckItem) (ExtendResult, error) {
 	const op = "extend"
 	var res ExtendResult
 	earlier := false
-	err := b.updatePending(ctx, op, topic, group, offsets, nil, func(c *GroupChange, off int64, p PendingEntry, ackWait time.Duration) {
+	err := b.updatePending(ctx, op, topic, group, items, nil, func(c *GroupChange, off int64, p PendingEntry, ackWait time.Duration) {
 		d := c.Now.Add(ackWait)
 		earlier = earlier || d.Before(p.Deadline)
 		p.Deadline = d
@@ -395,12 +400,13 @@ func (b *Broker) Extend(ctx context.Context, topic, group string, offsets []int6
 }
 
 // updatePending is the shared body of Ack, Nack and Extend: it checks
-// the request (names, then the optional check), then, under the topic lock, calls each for every distinct
-// in-flight offset in ascending order, collects the others in notPending,
-// runs the optional finish step, and persists the change in one store
-// call.
+// the request (names, items, then the optional check), then, under the
+// topic lock, calls each for every distinct offset whose items match its
+// current attempt (R-5), in ascending order, collects the others in
+// notPending, runs the optional finish step, and persists the change in
+// one store call.
 func (b *Broker) updatePending(
-	ctx context.Context, op, topic, group string, offsets []int64,
+	ctx context.Context, op, topic, group string, items []AckItem,
 	check func() error,
 	each func(c *GroupChange, off int64, p PendingEntry, ackWait time.Duration),
 	notPending *[]int64,
@@ -420,8 +426,13 @@ func (b *Broker) updatePending(
 			return fmt.Errorf("%s: %w", op, err)
 		}
 	}
-	if len(offsets) > MaxFetchMessages {
-		return fmt.Errorf("%s: %w: %d offsets; the limit is %d", op, ErrLimitExceeded, len(offsets), MaxFetchMessages)
+	if len(items) > MaxFetchMessages {
+		return fmt.Errorf("%s: %w: %d items; the limit is %d", op, ErrLimitExceeded, len(items), MaxFetchMessages)
+	}
+	for _, it := range items {
+		if it.DeliveryCount < 0 {
+			return fmt.Errorf("%s: %w: offset %d: delivery_count %d must not be negative", op, ErrInvalidArgument, it.Offset, it.DeliveryCount)
+		}
 	}
 	unlock := b.lockTopic(topic)
 	defer unlock()
@@ -435,15 +446,8 @@ func (b *Broker) updatePending(
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	change := b.newChange(topic, group, b.now())
-	sorted := slices.Clone(offsets)
-	slices.Sort(sorted)
-	for _, off := range slices.Compact(sorted) {
-		p, ok := g.Pending[off]
-		if !ok {
-			*notPending = append(*notPending, off)
-			continue
-		}
-		each(&change, off, p, info.Settings.AckWait)
+	for _, off := range matchItems(items, g.Pending, notPending) {
+		each(&change, off, g.Pending[off], info.Settings.AckWait)
 	}
 	for _, f := range finish {
 		if err := f(ctx, &change); err != nil {
@@ -454,4 +458,27 @@ func (b *Broker) updatePending(
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return nil
+}
+
+// matchItems applies R-5's matching rule: it returns, in ascending order,
+// the distinct offsets that are pending and named by at least one item
+// whose DeliveryCount is 0 or the offset's current attempt, and appends
+// every other distinct offset to notPending. Items naming the same offset
+// collapse into one, so a matching item wins over a stale one.
+func matchItems(items []AckItem, pending map[int64]PendingEntry, notPending *[]int64) []int64 {
+	matched := make(map[int64]bool, len(items))
+	for _, it := range items {
+		p, ok := pending[it.Offset]
+		m := ok && (it.DeliveryCount == 0 || it.DeliveryCount == p.DeliveryCount)
+		matched[it.Offset] = matched[it.Offset] || m
+	}
+	var out []int64
+	for _, off := range slices.Sorted(maps.Keys(matched)) {
+		if matched[off] {
+			out = append(out, off)
+		} else {
+			*notPending = append(*notPending, off)
+		}
+	}
+	return out
 }

@@ -125,7 +125,7 @@ func TestR16ReplayDLQ(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.fetch(t, "t", "g", 3)
-	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1, 2, 3}, DeadLetter: true}); err != nil {
+	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1, 2, 3), DeadLetter: true}); err != nil {
 		t.Fatal(err)
 	}
 	// A DLQ consumer has one of them in flight.
@@ -203,7 +203,7 @@ func TestR22DeleteTopicKeepsDLQ(t *testing.T) {
 	e := newEnv(t)
 	e.publish(t, "t", "1", "2")
 	e.fetch(t, "t", "g", 2)
-	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, DeadLetter: true}); err != nil {
+	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.b.DeleteTopic(ctx, "t"); err != nil {
@@ -300,7 +300,7 @@ func TestR19TopicSettings(t *testing.T) {
 	t.Run("dlq max_deliver stays 0", func(t *testing.T) {
 		e.publish(t, "q", "1")
 		e.fetch(t, "q", "g", 1)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "q", Group: "g", Offsets: []int64{1}, DeadLetter: true}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "q", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true}); err != nil {
 			t.Fatal(err)
 		}
 		_, err := e.b.UpdateTopic(ctx, "q.dlq", broker.SettingsUpdate{MaxDeliver: ptr(3)})

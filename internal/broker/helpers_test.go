@@ -90,7 +90,7 @@ func (e *env) fetch(t *testing.T, topic, group string, limit int) []broker.Deliv
 
 func (e *env) ack(t *testing.T, topic, group string, offs ...int64) broker.AckResult {
 	t.Helper()
-	res, err := e.b.Ack(context.Background(), topic, group, offs)
+	res, err := e.b.Ack(context.Background(), topic, group, broker.AnyAttempt(offs...))
 	if err != nil {
 		t.Fatalf("Ack: %v", err)
 	}

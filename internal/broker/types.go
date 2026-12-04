@@ -175,11 +175,30 @@ type FetchRequest struct {
 	Start Start         // for a new group only (R-9)
 }
 
+// AckItem names one delivery attempt in Ack, Nack and Extend (R-5): the
+// offset and the delivery count of the attempt being answered, as the
+// Delivery carried it. DeliveryCount 0 means any attempt (by offset
+// alone).
+type AckItem struct {
+	Offset        int64
+	DeliveryCount int
+}
+
+// AnyAttempt returns items that name offsets regardless of the attempt
+// (DeliveryCount 0), for callers that ack by offset alone.
+func AnyAttempt(offsets ...int64) []AckItem {
+	items := make([]AckItem, len(offsets))
+	for i, off := range offsets {
+		items[i] = AckItem{Offset: off}
+	}
+	return items
+}
+
 // NackRequest is a Nack call (spec §4.4).
 type NackRequest struct {
 	Topic      string
 	Group      string
-	Offsets    []int64
+	Items      []AckItem
 	Delay      time.Duration // redeliver after delay (R-6)
 	DeadLetter bool          // dead-letter at once (R-6, R-8)
 }

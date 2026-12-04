@@ -88,7 +88,7 @@ func TestR11WakesOnNack(t *testing.T) {
 		e.fetch(t, "t", "g", 1)
 		ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
 		waitTimers(t, e.clk, 2)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1)}); err != nil {
 			t.Fatal(err)
 		}
 		if r := result(t, ch); r.err != nil || len(r.ds) != 1 || r.ds[0].Offset != 1 {
@@ -101,7 +101,7 @@ func TestR11WakesOnNack(t *testing.T) {
 		e.fetch(t, "t", "g", 1) // deadline t0+10s
 		ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
 		waitTimers(t, e.clk, 2)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, Delay: 2 * time.Second}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), Delay: 2 * time.Second}); err != nil {
 			t.Fatal(err)
 		}
 		waitTimers(t, e.clk, 3) // woken, nothing yet, a new expiry timer at t0+2s
@@ -126,7 +126,7 @@ func TestR7ExtendEarlierDeadlineWakesWaiters(t *testing.T) {
 	if _, err := e.b.UpdateTopic(ctx, "t", broker.SettingsUpdate{AckWait: ptr(5 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	res, err := e.b.Extend(ctx, "t", "g", []int64{1}) // deadline t0+5s
+	res, err := e.b.Extend(ctx, "t", "g", broker.AnyAttempt(1)) // deadline t0+5s
 	if err != nil || len(res.Extended) != 1 {
 		t.Fatalf("Extend = %+v, %v", res, err)
 	}
@@ -147,7 +147,7 @@ func TestR11WakesOnDeadLetter(t *testing.T) {
 	e.publish(t, "t", "1", "2", "3")
 	e.fetch(t, "t", "g", 2)
 	// Create t.dlq with a first dead letter and drain it.
-	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, DeadLetter: true}); err != nil {
+	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true}); err != nil {
 		t.Fatal(err)
 	}
 	d := e.fetch(t, "t.dlq", "d", 10)
@@ -158,7 +158,7 @@ func TestR11WakesOnDeadLetter(t *testing.T) {
 		ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t.dlq", Group: "d", Wait: broker.MaxWait})
 		timers++
 		waitTimers(t, e.clk, timers)
-		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{2}, DeadLetter: true}); err != nil {
+		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(2), DeadLetter: true}); err != nil {
 			t.Fatal(err)
 		}
 		r := result(t, ch)
@@ -206,7 +206,7 @@ func TestR11WakesOnReplay(t *testing.T) {
 	e := newEnv(t)
 	e.publish(t, "t", "1")
 	e.fetch(t, "t", "g", 1)
-	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, DeadLetter: true}); err != nil {
+	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true}); err != nil {
 		t.Fatal(err)
 	}
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})

@@ -69,15 +69,15 @@ func authCases() []struct {
 			return err
 		}},
 		{"Ack", broker.ActionConsume, group, func(ctx context.Context, b *broker.Broker) error {
-			_, err := b.Ack(ctx, "t", "g", []int64{1})
+			_, err := b.Ack(ctx, "t", "g", broker.AnyAttempt(1))
 			return err
 		}},
 		{"Nack", broker.ActionConsume, group, func(ctx context.Context, b *broker.Broker) error {
-			_, err := b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}})
+			_, err := b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1)})
 			return err
 		}},
 		{"Extend", broker.ActionConsume, group, func(ctx context.Context, b *broker.Broker) error {
-			_, err := b.Extend(ctx, "t", "g", []int64{1})
+			_, err := b.Extend(ctx, "t", "g", broker.AnyAttempt(1))
 			return err
 		}},
 		{"Peek", broker.ActionRead, topic, func(ctx context.Context, b *broker.Broker) error {

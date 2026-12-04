@@ -71,7 +71,7 @@ func TestR17DLQNames(t *testing.T) {
 
 	e.publish(t, "x", "1")
 	e.fetch(t, "x", "g", 1)
-	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "x", Group: "g", Offsets: []int64{1}, DeadLetter: true}); err != nil {
+	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "x", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true}); err != nil {
 		t.Fatal(err)
 	}
 	// An existing DLQ accepts publishes and fetches.
@@ -273,12 +273,12 @@ func TestUpdatePendingStoreErrors(t *testing.T) {
 			e.store.failOn(method, broker.ErrUnavailable)
 			var errs []error
 			if method != "ReadMessages" { // only a dead-letter nack reads messages
-				_, err := e.b.Ack(ctx, "t", "g", []int64{1})
+				_, err := e.b.Ack(ctx, "t", "g", broker.AnyAttempt(1))
 				errs = append(errs, err)
-				_, err = e.b.Extend(ctx, "t", "g", []int64{1})
+				_, err = e.b.Extend(ctx, "t", "g", broker.AnyAttempt(1))
 				errs = append(errs, err)
 			}
-			_, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}, DeadLetter: true})
+			_, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), DeadLetter: true})
 			errs = append(errs, err)
 			for i, err := range errs {
 				wantCode(t, fmt.Sprint("call ", i), err, broker.ErrUnavailable)

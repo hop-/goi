@@ -18,12 +18,12 @@ func TestTopicStateReleasedForUnknownNames(t *testing.T) {
 		name := fmt.Sprintf("unknown-%d", i)
 		calls := []error{
 			func() error { _, err := e.b.Fetch(ctx, broker.FetchRequest{Topic: name, Group: "g"}); return err }(),
-			func() error { _, err := e.b.Ack(ctx, name, "g", []int64{1}); return err }(),
+			func() error { _, err := e.b.Ack(ctx, name, "g", broker.AnyAttempt(1)); return err }(),
 			func() error {
-				_, err := e.b.Nack(ctx, broker.NackRequest{Topic: name, Group: "g", Offsets: []int64{1}})
+				_, err := e.b.Nack(ctx, broker.NackRequest{Topic: name, Group: "g", Items: broker.AnyAttempt(1)})
 				return err
 			}(),
-			func() error { _, err := e.b.Extend(ctx, name, "g", []int64{1}); return err }(),
+			func() error { _, err := e.b.Extend(ctx, name, "g", broker.AnyAttempt(1)); return err }(),
 			func() error { _, err := e.b.UpdateTopic(ctx, name, broker.SettingsUpdate{}); return err }(),
 			func() error { _, err := e.b.ResetGroup(ctx, name, "g", broker.ResetTarget{}); return err }(),
 			func() error { _, err := e.b.ReplayDLQ(ctx, name, 1); return err }(),
@@ -50,7 +50,7 @@ func TestTopicStateReleasedAfterUseAndDelete(t *testing.T) {
 	e.publish(t, "t", "1", "2")
 	e.fetch(t, "t", "g", 1)
 	e.ack(t, "t", "g", 1)
-	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Offsets: []int64{1}}); err != nil {
+	if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1)}); err != nil {
 		t.Fatal(err)
 	}
 	broker.RetainOnce(ctx, e.b)
@@ -75,7 +75,7 @@ func TestTopicStateReleasedAfterUseAndDelete(t *testing.T) {
 					return
 				}
 				offs := offsets(ds)
-				if _, err := e.b.Ack(ctx, "t", fmt.Sprint("g", i%3), offs); err != nil {
+				if _, err := e.b.Ack(ctx, "t", fmt.Sprint("g", i%3), broker.AnyAttempt(offs...)); err != nil {
 					t.Error(err)
 					return
 				}
