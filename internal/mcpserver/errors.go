@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hop-/goi/client"
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/wire"
 )
@@ -63,18 +62,13 @@ func ErrorCodeOf(text string) (string, bool) {
 }
 
 // errorCode maps a backend error to its code: unsupported_protocol for a
-// wire version mismatch, unavailable for a closed bridge connection, else
-// the broker's mapping (the client library's errors wrap the same
-// sentinels).
+// wire version mismatch, else the broker's mapping (the client library's
+// errors wrap the same sentinels).
 func errorCode(err error) string {
-	switch {
-	case errors.Is(err, wire.ErrUnsupportedProtocol):
+	if errors.Is(err, wire.ErrUnsupportedProtocol) {
 		return wire.CodeUnsupportedProtocol
-	case errors.Is(err, client.ErrClosed):
-		return broker.CodeUnavailable
-	default:
-		return broker.Code(err)
 	}
+	return broker.Code(err)
 }
 
 // codedError is a tool error: "[code] " and the described error, which it

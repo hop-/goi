@@ -209,7 +209,7 @@ func TestTwoPhaseShutdown(t *testing.T) {
 				return nil
 			}}
 			a := &App{log: slog.New(slog.NewTextHandler(logs, nil)), stopTimeout: tc.stop, drainTimeout: tc.drain,
-				drainer: d, ready: make(chan struct{}), listeners: []Listener{l}}
+				drainers: []Drainer{d}, ready: make(chan struct{}), listeners: []Listener{l}}
 			ctx, cancel := context.WithCancel(context.Background())
 			res := make(chan error, 1)
 			go func() { res <- a.Run(ctx) }()
@@ -236,10 +236,10 @@ func TestDrainerFromHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.drainer != h || a.broker != nil || a.drainTimeout != server.DrainTimeout {
-		t.Fatalf("drainer %v, broker %v, drain timeout %v", a.drainer, a.broker, a.drainTimeout)
+	if len(a.drainers) != 1 || a.drainers[0] != h || a.broker != nil || a.drainTimeout != server.DrainTimeout {
+		t.Fatalf("drainers %v, broker %v, drain timeout %v", a.drainers, a.broker, a.drainTimeout)
 	}
-	if a2, err := New(testConfig(t), panicOnP{}, nil); err != nil || a2.drainer != nil {
+	if a2, err := New(testConfig(t), panicOnP{}, nil); err != nil || len(a2.drainers) != 0 {
 		t.Fatalf("a handler without Shutdown became a drainer: %v", err)
 	}
 }

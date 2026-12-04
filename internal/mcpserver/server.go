@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"log/slog"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -34,7 +35,11 @@ type Server struct {
 	admin          bool
 	maxResultBytes int64
 	log            *slog.Logger
+	version        string
 	server         *mcp.Server
+
+	drain     chan struct{} // closed by Drain
+	drainOnce sync.Once
 }
 
 // New returns the MCP server of backend.
@@ -44,6 +49,8 @@ func New(backend Backend, opts Options) *Server {
 		admin:          opts.Admin,
 		maxResultBytes: opts.MaxResultBytes,
 		log:            opts.Logger,
+		version:        opts.Version,
+		drain:          make(chan struct{}),
 	}
 	if s.maxResultBytes <= 0 {
 		s.maxResultBytes = DefaultMaxResultBytes

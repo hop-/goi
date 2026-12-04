@@ -30,7 +30,8 @@ deadline is delivered again, up to max_deliver times, then dead-lettered.
 
 Running:
   With no command, goi runs the server (the same as "goi app"): QUIC
-  (UDP) and TCP on 127.0.0.1:4554. SIGINT or SIGTERM stops it cleanly.
+  (UDP) and TCP on 127.0.0.1:4554, and MCP over HTTP on
+  127.0.0.1:4555/mcp. SIGINT or SIGTERM stops it cleanly.
 
 For AI agents:
   Run "goi docs" to list the built-in documentation topics, then

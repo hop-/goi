@@ -230,7 +230,7 @@ func (s *Server) fetch(ctx context.Context, _ *mcp.CallToolRequest, in FetchInpu
 	if err != nil {
 		return nil, FetchOutput{}, err
 	}
-	ds, err := s.backend.Fetch(ctx, FetchRequest{
+	ds, err := s.fetchUntilDrain(ctx, FetchRequest{
 		Topic: in.Topic, Group: in.Group, Max: limit, Wait: wait, Start: start, MaxBytes: s.maxResultBytes,
 	})
 	if err != nil {
@@ -246,6 +246,29 @@ func (s *Server) fetch(ctx context.Context, _ *mcp.CallToolRequest, in FetchInpu
 		out.Deliveries[i] = deliveryOutput(in.Group, d)
 	}
 	return nil, out, nil
+}
+
+// fetchUntilDrain runs a fetch whose wait (long poll) ends early, with an
+// empty result, when the server starts shutting down (Drain), like the
+// wire protocol's long polls (R-26).
+func (s *Server) fetchUntilDrain(ctx context.Context, req FetchRequest) ([]Delivery, error) {
+	if req.Wait <= 0 {
+		return s.backend.Fetch(ctx, req)
+	}
+	pollCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { // ends with the fetch at the latest (deferred cancel)
+		select {
+		case <-s.drain:
+			cancel()
+		case <-pollCtx.Done():
+		}
+	}()
+	ds, err := s.backend.Fetch(pollCtx, req)
+	if err != nil && ctx.Err() == nil && s.Draining() && errors.Is(err, context.Canceled) {
+		return nil, nil
+	}
+	return ds, err
 }
 
 // release gives back deliveries a fetch result had no room for, so they

@@ -9,6 +9,7 @@ import (
 
 	"github.com/hop-/goi/internal/store/sqlite"
 	"github.com/hop-/goi/internal/wire"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
 
@@ -18,8 +19,8 @@ func newVersionCmd() *cobra.Command {
 		Use:   "version",
 		Short: "Show the goi version",
 		Long: `Print the goi version. With --json, also print the Go version, the
-storage format version, and the wire protocol versions this build speaks,
-so tools can check compatibility. version never opens storage.`,
+storage format version, the wire protocol versions and the newest MCP
+protocol version this build speaks, so tools can check compatibility. version never opens storage.`,
 		Example: `  goi version
   goi version --json`,
 		Args: cobra.NoArgs,
@@ -36,8 +37,8 @@ so tools can check compatibility. version never opens storage.`,
 	return c
 }
 
-// versionInfo is the output of version --json. MCPProtocol stays empty, and
-// is left out, until the MCP server exists.
+// versionInfo is the output of version --json (R-37). MCPProtocol is the
+// newest MCP protocol version this build's MCP server speaks.
 type versionInfo struct {
 	Version       string `json:"version"`
 	Go            string `json:"go"`
@@ -52,6 +53,7 @@ func currentVersionInfo() versionInfo {
 		Go:            runtime.Version(),
 		StorageFormat: sqlite.FormatVersion,
 		WireProtocol:  wire.SupportedProtocolVersions,
+		MCPProtocol:   mcp.SupportedProtocolVersions()[0],
 	}
 }
 

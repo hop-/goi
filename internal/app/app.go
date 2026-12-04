@@ -16,6 +16,7 @@ import (
 
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/config"
+	"github.com/hop-/goi/internal/mcpserver"
 	"github.com/hop-/goi/internal/server"
 	"github.com/hop-/goi/internal/store/memory"
 	"github.com/hop-/goi/internal/store/sqlite"
@@ -37,8 +38,10 @@ type Listener interface {
 	Close() error
 }
 
-// Drainer is a connection handler with a graceful stop (R-26):
-// server.SessionHandler. Run calls Shutdown before it stops the listeners.
+// Drainer is a part of the server with a graceful stop (R-26): the wire
+// protocol's server.SessionHandler and the MCP HTTP listener. Run calls
+// every Drainer's Shutdown, at the same time, before it stops the
+// listeners.
 type Drainer interface {
 	Shutdown(ctx context.Context) error
 }
@@ -49,7 +52,7 @@ type App struct {
 	listeners    []Listener
 	stopTimeout  time.Duration
 	drainTimeout time.Duration
-	drainer      Drainer
+	drainers     []Drainer
 	broker       *broker.Broker
 	closeStore   func() error
 	ready        chan struct{}
@@ -99,7 +102,7 @@ func New(cfg config.Config, h server.ConnHandler, log *slog.Logger, opts ...Opti
 		h = sh
 	}
 	if d, ok := h.(Drainer); ok {
-		a.drainer = d
+		a.drainers = append(a.drainers, d)
 	}
 
 	if cfg.QUIC {
@@ -121,8 +124,22 @@ func New(cfg config.Config, h server.ConnHandler, log *slog.Logger, opts ...Opti
 		a.listeners = append(a.listeners, server.NewTCPListener(addr, fileCert, h, log))
 	}
 	if cfg.MCPHTTP {
-		// The MCP HTTP listener is added with the MCP server (plan set 6).
-		log.Debug("MCP HTTP is not available in this build yet", "port", cfg.MCPPort)
+		if a.broker == nil {
+			return nil, errors.New("MCP_HTTP needs the server's own broker: turn it off when passing a connection handler")
+		}
+		srv := mcpserver.New(mcpserver.BrokerBackend{Broker: a.broker}, mcpserver.Options{
+			Version:        o.version,
+			Admin:          cfg.MCPAdmin,
+			MaxResultBytes: int64(cfg.MCPMaxResultBytes),
+			Logger:         log,
+		})
+		addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.MCPPort))
+		l := mcpserver.NewHTTPListener(addr, fileCert, srv, mcpserver.HTTPOptions{
+			MaxRequestBodyBytes: mcpserver.RequestBodyBytes(int64(cfg.MaxMessageBytes)),
+			Logger:              log,
+		}, log)
+		a.listeners = append(a.listeners, l)
+		a.drainers = append(a.drainers, l)
 	}
 	return a, nil
 }
@@ -232,14 +249,7 @@ func (a *App) Run(ctx context.Context) error {
 	<-stopCtx.Done()
 	a.log.Info("shutting down")
 	begin := time.Now()
-	if a.drainer != nil {
-		drain := min(a.drainTimeout, a.stopTimeout)
-		dctx, cancel := context.WithTimeout(context.Background(), drain)
-		if err := a.drainer.Shutdown(dctx); err != nil {
-			a.log.Warn("requests still in flight after the drain timeout; closing their connections", "drain_timeout", drain)
-		}
-		cancel()
-	}
+	a.drain()
 	cancelServe()
 	done := make(chan struct{})
 	go func() { // exits when the listeners do, even after a timeout
@@ -273,6 +283,26 @@ collect:
 	}
 	a.log.Info("stopped")
 	return nil
+}
+
+// drain runs every Drainer's Shutdown at the same time, bounded by the
+// drain timeout.
+func (a *App) drain() {
+	if len(a.drainers) == 0 {
+		return
+	}
+	d := min(a.drainTimeout, a.stopTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, dr := range a.drainers {
+		wg.Go(func() {
+			if err := dr.Shutdown(ctx); err != nil {
+				a.log.Warn("requests still in flight after the drain timeout; closing their connections", "drain_timeout", d, "error", err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // closeBackend closes the store the app opened, if any.
