@@ -321,3 +321,92 @@ func TestBridgeErrors(t *testing.T) {
 		t.Errorf("bounded fetch after Close: %v", err)
 	}
 }
+
+// fetchAll fetches through the bridge until a fetch comes back empty,
+// acking each batch, and returns the payloads seen in order.
+func fetchAll(t *testing.T, cs *mcp.ClientSession, bound int) []string {
+	t.Helper()
+	ctx := context.Background()
+	var seen []string
+	for range 20 {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "fetch", Arguments: map[string]any{"topic": "t", "group": "g"}})
+		if err != nil || res.IsError {
+			t.Fatalf("fetch: %v %+v", err, res)
+		}
+		var out mcpserver.FetchOutput
+		data, _ := json.Marshal(res.StructuredContent)
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Deliveries) == 0 {
+			return seen
+		}
+		var size int
+		var its []any
+		for _, d := range out.Deliveries {
+			size += len(d.Payload)
+			seen = append(seen, d.Payload)
+			its = append(its, map[string]any{"offset": d.Offset, "delivery_count": d.DeliveryCount})
+		}
+		if size > bound && len(out.Deliveries) > 1 {
+			t.Errorf("fetch returned %d bytes in %d deliveries", size, len(out.Deliveries))
+		}
+		if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "ack", Arguments: map[string]any{"topic": "t", "group": "g", "items": its}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("fetch never came back empty")
+	return nil
+}
+
+// The earlier blocking case: with max_deliver 2 and a bound that gives a
+// delivery back on every fetch, every message is still returned and none
+// is dead-lettered.
+func TestBridgeRepeatedGiveBack(t *testing.T) {
+	urls := server(t, nil)
+	c := dial(t, urls["tcp"])
+	cs := bridge(t, c, mcpserver.Options{MaxResultBytes: 5})
+	ctx := context.Background()
+	maxDeliver := 2
+	if _, err := c.CreateTopic(ctx, "t", client.TopicSettingsUpdate{MaxDeliver: &maxDeliver}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"aaa", "bbb", "ccc", "ddd", "eee", "fffff", "g"}
+	for _, p := range want {
+		if _, err := c.Publish(ctx, "t", client.Message{Payload: []byte(p)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seen := fetchAll(t, cs, 5); strings.Join(seen, ",") != strings.Join(want, ",") {
+		t.Errorf("seen %v, want %v", seen, want)
+	}
+	if st, err := c.TopicStats(ctx, "t.dlq"); err == nil && st.Count != 0 {
+		t.Errorf("%d messages dead-lettered", st.Count)
+	}
+}
+
+// A long poll through the bridge returns a message published while it
+// waits.
+func TestBridgeLongPoll(t *testing.T) {
+	urls := server(t, nil)
+	c := dial(t, urls["tcp"])
+	cs := bridge(t, c, mcpserver.Options{MaxResultBytes: 100})
+	ctx := context.Background()
+	if _, err := c.Publish(ctx, "t", client.Message{Payload: []byte("first")}); err != nil {
+		t.Fatal(err)
+	}
+	fetchAll(t, cs, 100)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = c.Publish(context.Background(), "t", client.Message{Payload: []byte("late")})
+	}()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "fetch", Arguments: map[string]any{"topic": "t", "group": "g", "wait_seconds": 10}})
+	if err != nil || res.IsError {
+		t.Fatalf("fetch: %v %+v", err, res)
+	}
+	var out mcpserver.FetchOutput
+	data, _ := json.Marshal(res.StructuredContent)
+	if err := json.Unmarshal(data, &out); err != nil || len(out.Deliveries) != 1 || out.Deliveries[0].Payload != "late" {
+		t.Errorf("long poll: %+v %v", out, err)
+	}
+}

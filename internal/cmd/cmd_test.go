@@ -67,6 +67,9 @@ func TestVersionJSON(t *testing.T) {
 	if !ok || len(wp) != 1 || wp[0] != float64(1) {
 		t.Errorf("wireProtocol = %v", got["wireProtocol"])
 	}
+	if p, _ := got["mcpProtocol"].(string); len(p) != len("2006-01-02") || p[4] != '-' || p[7] != '-' {
+		t.Errorf("mcpProtocol = %v, want a YYYY-MM-DD version", got["mcpProtocol"])
+	}
 	if want := mcp.SupportedProtocolVersions()[0]; got["mcpProtocol"] != want {
 		t.Errorf("mcpProtocol = %v, want %q (the newest MCP protocol version, F-017)", got["mcpProtocol"], want)
 	}

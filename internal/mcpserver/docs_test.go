@@ -69,8 +69,20 @@ func TestErrorsTopicComplete(t *testing.T) {
 // AC-22: instructions name the docs; every topic is a goi://docs resource.
 func TestDocsResources(t *testing.T) {
 	cs, _ := session(t, Options{})
-	if got := cs.InitializeResult().Instructions; got == "" || !strings.Contains(got, DocsURIPrefix) {
+	got := cs.InitializeResult().Instructions
+	if got == "" || !strings.Contains(got, DocsURIPrefix) {
 		t.Errorf("instructions %q don't point at the docs resources", got)
+	}
+	// R-35: the instructions give the fetch -> work -> ack loop.
+	for _, w := range []string{"fetch", "ack", "nack", "extend", "dlq"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("instructions don't mention %s", w)
+		}
+	}
+	for _, name := range docs.Names {
+		if !strings.Contains(got, DocsURIPrefix+name) {
+			t.Errorf("instructions don't list %s", name)
+		}
 	}
 	res, err := cs.ListResources(context.Background(), nil)
 	if err != nil {
@@ -86,7 +98,7 @@ func TestDocsResources(t *testing.T) {
 			continue
 		}
 		want, _ := DocsTopic(name)
-		if len(r.Contents) != 1 || !strings.Contains(r.Contents[0].Text, strings.TrimSpace(want.Content)[:40]) {
+		if len(r.Contents) != 1 || r.Contents[0].Text != want.Content || r.Contents[0].MIMEType != "text/markdown" {
 			t.Errorf("resource %s content differs from the topic", name)
 		}
 	}

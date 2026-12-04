@@ -103,38 +103,41 @@ func mcpResponses(t *testing.T, out string) map[float64]map[string]any {
 // AC-21: "goi mcp" serves the tools over stdio against a running server
 // and ends with status 0 when stdin closes, over TCP and TLS.
 func TestMCPBridge(t *testing.T) {
-	for _, tlsOn := range []bool{false, true} {
-		urls, cert := clientServer(t, tlsOn)
-		url := urls["tcp"]
-		var extra []string
-		if tlsOn {
-			url = urls["tls"]
-			extra = []string{"--ca-file", cert.CertFile}
-		}
+	plain, _ := clientServer(t, false)
+	secure, cert := clientServer(t, true)
+	for _, tc := range []struct {
+		url   string
+		extra []string
+	}{
+		{plain["tcp"], nil},
+		{secure["tls"], []string{"--ca-file", cert.CertFile}},
+		{secure["quic"], []string{"--ca-file", cert.CertFile}},
+	} {
+		url, extra := tc.url, tc.extra
 		in := mcpInit +
 			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"publish","arguments":{"topic":"t","messages":[{"payload":"hi"}]}}}` + "\n" +
 			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"topic_stats","arguments":{"topic":"nope"}}}` + "\n" +
 			`{"jsonrpc":"2.0","id":4,"method":"tools/list"}` + "\n"
 		out, errOut, err := mcpBridge(t, url, in, []int{2, 3, 4}, extra...)
 		if err != nil {
-			t.Fatalf("tls=%v: goi mcp = %v; stderr %s", tlsOn, err, errOut)
+			t.Fatalf("url=%v: goi mcp = %v; stderr %s", url, err, errOut)
 		}
 		resp := mcpResponses(t, out)
 		pub, _ := json.Marshal(resp[2])
-		if !strings.Contains(string(pub), `\"offsets\":[1]`) {
-			t.Errorf("tls=%v: publish response %s", tlsOn, pub)
+		if !strings.Contains(string(pub), `\"offsets\":[`) {
+			t.Errorf("url=%v: publish response %s", url, pub)
 		}
 		stats, _ := json.Marshal(resp[3])
 		if !strings.Contains(string(stats), `"isError":true`) || !strings.Contains(string(stats), `[not_found] topic stats: `) ||
 			strings.Contains(string(stats), `[not_found] [not_found]`) {
-			t.Errorf("tls=%v: error response %s", tlsOn, stats)
+			t.Errorf("url=%v: error response %s", url, stats)
 		}
 		list, _ := json.Marshal(resp[4])
 		if strings.Contains(string(list), `"create_topic"`) || !strings.Contains(string(list), `"fetch"`) {
-			t.Errorf("tls=%v: tools without --mcp-admin: %s", tlsOn, list)
+			t.Errorf("url=%v: tools without --mcp-admin: %s", url, list)
 		}
 		if !strings.Contains(errOut, "serving MCP over stdio") {
-			t.Errorf("tls=%v: stderr %q", tlsOn, errOut)
+			t.Errorf("url=%v: stderr %q", url, errOut)
 		}
 	}
 }
