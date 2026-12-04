@@ -7,14 +7,10 @@ import (
 	"runtime"
 	"runtime/debug"
 
+	"github.com/hop-/goi/internal/store/sqlite"
 	"github.com/hop-/goi/internal/wire"
 	"github.com/spf13/cobra"
 )
-
-// Placeholder until the package that owns this version exists: plan set 5
-// replaces storageFormatVersion with internal/store/sqlite.FormatVersion,
-// and the MCP protocol version comes from the MCP SDK (set 6).
-const storageFormatVersion = 1
 
 func newVersionCmd() *cobra.Command {
 	var asJSON bool
@@ -54,7 +50,7 @@ func currentVersionInfo() versionInfo {
 	return versionInfo{
 		Version:       getVersion(),
 		Go:            runtime.Version(),
-		StorageFormat: storageFormatVersion,
+		StorageFormat: sqlite.FormatVersion,
 		WireProtocol:  wire.SupportedProtocolVersions,
 	}
 }

@@ -9,6 +9,11 @@
 // Store method that changes state is one transaction on it. Reads use a
 // separate pool of read-only connections and run in read transactions, so
 // a read sees one committed state.
+//
+// Open takes the data-directory lock goi.lock (R-30) and checks the file's
+// application_id and user_version (FormatVersion) before it uses the file
+// (R-29); see format.go. Compatibility fixtures of released formats live in
+// testdata/compat, written by ./compatgen.
 package sqlite
 
 import (
@@ -48,12 +53,16 @@ type Options struct {
 	Logger *slog.Logger
 	// MaxReaders bounds the read pool; 0 means max(4, GOMAXPROCS).
 	MaxReaders int
+	// NoCreate makes Open fail with ErrNoDatabase, creating nothing, when
+	// the directory has no goi database (the offline utils commands).
+	NoCreate bool
 }
 
 // Store is a broker.Store backed by SQLite. It is safe for concurrent use.
 type Store struct {
 	path    string
 	log     *slog.Logger
+	lock    *dirLock
 	writer  *sql.DB // one connection: serializes writes
 	readers *sql.DB // read-only connections
 
@@ -81,23 +90,49 @@ func dsn(path string, readOnly bool) string {
 	return path + "?" + q.Encode()
 }
 
-// Open opens (creating it when missing) the store in dir, whose database
-// file is dir/goi.db.
-func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
+// Open opens the store in dir, whose database file is dir/goi.db. It
+// takes the data-directory lock dir/goi.lock (ErrDataDirInUse while
+// another process or Store holds it, R-30), then checks the file's format
+// (R-29): a new or empty file is created, the current format opens, the
+// previous one is migrated, and anything else fails with
+// ErrIncompatibleStore. The lock is held until Close.
+func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
 	if opts.MaxReaders <= 0 {
 		opts.MaxReaders = max(4, runtime.GOMAXPROCS(0))
 	}
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return nil, fmt.Errorf("creating data directory %s: %w", dir, err)
-	}
 	path := filepath.Join(dir, FileName)
 	if strings.ContainsRune(path, '?') {
 		return nil, fmt.Errorf("data directory %s: a path with '?' is not supported", dir)
 	}
-	s := &Store{path: path, log: opts.Logger}
+	if opts.NoCreate {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w in %s", ErrNoDatabase, dir)
+		} else if err != nil {
+			return nil, fmt.Errorf("opening %s: %w", path, err)
+		}
+	} else if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("creating data directory %s: %w", dir, err)
+	}
+
+	lock, err := acquireLock(filepath.Join(dir, LockFileName))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, lock.Release())
+		}
+	}()
+	if lock.unsupported {
+		opts.Logger.Warn("data-directory locking is not supported on "+runtime.GOOS+"; never run two goi processes on one data directory", "dir", dir)
+	}
+	if err := checkFormat(ctx, path, opts.NoCreate, opts.Logger); err != nil {
+		return nil, err
+	}
+	s := &Store{path: path, log: opts.Logger, lock: lock}
 
 	w, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {
@@ -107,13 +142,11 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 	w.SetMaxIdleConns(1)
 	w.SetConnMaxLifetime(0)
 	w.SetConnMaxIdleTime(0)
-	s.writer = w
-	if err := s.initSchema(ctx); err != nil {
+	// Connecting the writer switches the file to WAL before any reader
+	// connects.
+	if err := w.PingContext(ctx); err != nil {
 		return nil, errors.Join(fmt.Errorf("opening %s: %w", path, err), w.Close())
 	}
-
-	// The read pool opens after the writer has created the file and
-	// switched it to WAL.
 	r, err := sql.Open("sqlite", dsn(path, true))
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("opening %s: %w", path, err), w.Close())
@@ -123,22 +156,24 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 	if err := r.PingContext(ctx); err != nil {
 		return nil, errors.Join(fmt.Errorf("opening %s: %w", path, err), r.Close(), w.Close())
 	}
-	s.readers = r
+	s.writer, s.readers = w, r
 	return s, nil
 }
 
 // Path returns the database file's path.
 func (s *Store) Path() string { return s.path }
 
-// Close closes both pools. Later calls return the first call's result;
-// other methods fail with broker.ErrUnavailable after Close.
+// Close closes both pools, then releases the data-directory lock. Later
+// calls return the first call's result; other methods fail with
+// broker.ErrUnavailable after Close.
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		s.closeErr = errors.Join(s.readers.Close(), s.writer.Close())
-		if s.closeErr != nil {
-			s.closeErr = fmt.Errorf("closing %s: %w", s.path, s.closeErr)
+		err := errors.Join(s.readers.Close(), s.writer.Close())
+		if err != nil {
+			err = fmt.Errorf("closing %s: %w", s.path, err)
 		}
+		s.closeErr = errors.Join(err, s.lock.Release())
 	})
 	return s.closeErr
 }
