@@ -609,3 +609,153 @@ func TestR3ExpiredMessageGone(t *testing.T) {
 		t.Errorf("pending = %d, want 1 (only offset 2)", st.Pending)
 	}
 }
+
+// pendingEntry reads a group's pending entry for off from the store.
+func (e *env) pendingEntry(t *testing.T, topic, group string, off int64) (broker.PendingEntry, bool) {
+	t.Helper()
+	g, err := e.mem.GetGroup(context.Background(), topic, group)
+	if err != nil {
+		t.Fatalf("GetGroup: %v", err)
+	}
+	p, ok := g.Pending[off]
+	return p, ok
+}
+
+// R-5, R-6, R-7 (revised 2026-12-04, D12): an item matches only when its
+// delivery_count is 0 or the current attempt; a mismatch is not_pending
+// and leaves the entry, its deadline and count untouched.
+func TestR5R6R7MatchAttempt(t *testing.T) {
+	ctx := context.Background()
+	// redelivered returns an env whose offset 1 is in its second attempt.
+	redelivered := func(t *testing.T) *env {
+		t.Helper()
+		e := newEnv(t)
+		e.publish(t, "t", "1")
+		e.fetch(t, "t", "g", 1)
+		e.clk.Advance(10 * time.Second)
+		if ds := e.fetch(t, "t", "g", 1); len(ds) != 1 || ds[0].DeliveryCount != 2 {
+			t.Fatalf("redelivery = %+v", ds)
+		}
+		return e
+	}
+	stale := []broker.AckItem{{Offset: 1, DeliveryCount: 1}}
+	untouched := func(t *testing.T, e *env, before broker.PendingEntry) {
+		t.Helper()
+		after, ok := e.pendingEntry(t, "t", "g", 1)
+		if !ok || after != before {
+			t.Fatalf("pending entry changed: %+v -> %+v (present %v)", before, after, ok)
+		}
+	}
+
+	t.Run("nack with a stale count", func(t *testing.T) {
+		e := redelivered(t)
+		before, _ := e.pendingEntry(t, "t", "g", 1)
+		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: stale})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "nacked", res.Nacked, nil)
+		eqOffsets(t, "not_pending", res.NotPending, []int64{1})
+		untouched(t, e, before)
+	})
+	t.Run("dead-letter nack with a stale count", func(t *testing.T) {
+		e := redelivered(t)
+		before, _ := e.pendingEntry(t, "t", "g", 1)
+		res, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: stale, DeadLetter: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "not_pending", res.NotPending, []int64{1})
+		untouched(t, e, before)
+		if _, err := e.b.TopicStats(ctx, "t.dlq"); !errors.Is(err, broker.ErrNotFound) {
+			t.Fatalf("a stale dead-letter nack created the DLQ: %v", err)
+		}
+	})
+	t.Run("extend with a stale count", func(t *testing.T) {
+		e := redelivered(t)
+		before, _ := e.pendingEntry(t, "t", "g", 1)
+		e.clk.Advance(3 * time.Second)
+		res, err := e.b.Extend(ctx, "t", "g", stale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "extended", res.Extended, nil)
+		eqOffsets(t, "not_pending", res.NotPending, []int64{1})
+		untouched(t, e, before)
+	})
+	t.Run("current count nacks, dead-letters and extends", func(t *testing.T) {
+		cur := []broker.AckItem{{Offset: 1, DeliveryCount: 2}}
+		e := redelivered(t)
+		e.clk.Advance(3 * time.Second)
+		res, err := e.b.Extend(ctx, "t", "g", cur)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "extended", res.Extended, []int64{1})
+		if p, _ := e.pendingEntry(t, "t", "g", 1); p.DeliveryCount != 2 || !p.Deadline.Equal(e.clk.Now().Add(10*time.Second)) {
+			t.Fatalf("extended entry = %+v", p)
+		}
+		nres, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: cur, DeadLetter: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "dead-lettered", nres.Nacked, []int64{1})
+		if _, ok := e.pendingEntry(t, "t", "g", 1); ok {
+			t.Fatal("dead-lettered offset still pending")
+		}
+	})
+	t.Run("count 0 means any attempt", func(t *testing.T) {
+		e := redelivered(t)
+		res, err := e.b.Ack(ctx, "t", "g", []broker.AckItem{{Offset: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "acked", res.Acked, []int64{1})
+	})
+	t.Run("a future count does not match", func(t *testing.T) {
+		e := redelivered(t)
+		res, err := e.b.Ack(ctx, "t", "g", []broker.AckItem{{Offset: 1, DeliveryCount: 3}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "not_pending", res.NotPending, []int64{1})
+	})
+	t.Run("duplicates: a matching item wins over a stale one", func(t *testing.T) {
+		e := redelivered(t)
+		res, err := e.b.Ack(ctx, "t", "g", []broker.AckItem{{Offset: 1, DeliveryCount: 1}, {Offset: 1, DeliveryCount: 2}, {Offset: 1, DeliveryCount: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "acked", res.Acked, []int64{1})
+		eqOffsets(t, "not_pending", res.NotPending, nil)
+	})
+	t.Run("duplicates: all stale is one not_pending", func(t *testing.T) {
+		e := redelivered(t)
+		res, err := e.b.Ack(ctx, "t", "g", []broker.AckItem{{Offset: 1, DeliveryCount: 1}, {Offset: 1, DeliveryCount: 3}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eqOffsets(t, "not_pending", res.NotPending, []int64{1})
+	})
+	t.Run("negative count is invalid", func(t *testing.T) {
+		e := redelivered(t)
+		bad := []broker.AckItem{{Offset: 1, DeliveryCount: -1}}
+		_, err := e.b.Ack(ctx, "t", "g", bad)
+		wantCode(t, "Ack", err, broker.ErrInvalidArgument)
+		_, err = e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: bad})
+		wantCode(t, "Nack", err, broker.ErrInvalidArgument)
+		_, err = e.b.Extend(ctx, "t", "g", bad)
+		wantCode(t, "Extend", err, broker.ErrInvalidArgument)
+	})
+}
+
+// AnyAttempt builds count-0 items in order.
+func TestAnyAttempt(t *testing.T) {
+	got := broker.AnyAttempt(3, 1)
+	if len(got) != 2 || got[0] != (broker.AckItem{Offset: 3}) || got[1] != (broker.AckItem{Offset: 1}) {
+		t.Fatalf("AnyAttempt = %+v", got)
+	}
+	if len(broker.AnyAttempt()) != 0 {
+		t.Fatal("AnyAttempt() not empty")
+	}
+}

@@ -1,0 +1,190 @@
+package app
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	goiv1 "github.com/hop-/goi/api/goi/v1"
+	"github.com/hop-/goi/internal/config"
+	"github.com/hop-/goi/internal/server"
+	"github.com/hop-/goi/internal/wire"
+)
+
+const maxFrame = 8 << 20
+
+// AC-12, R-26: with no handler given, the app serves the wire protocol
+// over the broker on QUIC and TCP, reports its version in Welcome, and on
+// shutdown sends GoAway before Run returns.
+func TestWireProtocolEndToEnd(t *testing.T) {
+	for _, transport := range []string{server.TransportTCP, server.TransportQUIC} {
+		t.Run(transport, func(t *testing.T) {
+			a, err := New(testConfig(t), nil, slog.New(slog.DiscardHandler), WithVersion("v1.2.3"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cancel, res := start(t, a)
+			var s wire.Stream
+			if transport == server.TransportTCP {
+				c, err := net.Dial("tcp", addrOf(t, a, transport))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				s = c
+			} else {
+				q := dialQUIC(t, addrOf(t, a, transport), &tls.Config{InsecureSkipVerify: true})
+				s = q
+			}
+			w, err := wire.ClientHandshake(s, &goiv1.Hello{ClientName: "e2e"}, maxFrame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.GetServerVersion() != "v1.2.3" || w.GetMaxMessageBytes() != 1<<20 || w.GetIdleTimeoutMs() != 60000 {
+				t.Fatalf("Welcome = %v", w)
+			}
+			call := func(id uint64, f *goiv1.Frame) *goiv1.Frame {
+				t.Helper()
+				f.RequestId = id
+				if err := wire.WriteFrame(s, f, maxFrame); err != nil {
+					t.Fatal(err)
+				}
+				got, err := wire.ReadFrame(s, maxFrame)
+				if err != nil || got.GetRequestId() != id {
+					t.Fatalf("answer = %v, %v", got, err)
+				}
+				return got
+			}
+			call(1, &goiv1.Frame{Body: &goiv1.Frame_Publish{Publish: &goiv1.Publish{Topic: "t", Messages: []*goiv1.NewMessage{{Payload: []byte("x")}}}}})
+			f := call(2, &goiv1.Frame{Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g"}}})
+			if ds := f.GetFetchResult().GetDeliveries(); len(ds) != 1 || string(ds[0].GetPayload()) != "x" {
+				t.Fatalf("Fetch = %v", f)
+			}
+
+			begin := time.Now()
+			cancel()
+			f, err = wire.ReadFrame(s, maxFrame)
+			if err != nil || f.GetGoAway().GetReason() != goiv1.GoAwayReason_GO_AWAY_REASON_SHUTTING_DOWN {
+				t.Fatalf("after shutdown: %v, %v", f, err)
+			}
+			if q, ok := s.(quicStream); ok {
+				_ = q.conn.CloseWithError(0, "")
+			}
+			select {
+			case err := <-res:
+				if err != nil {
+					t.Fatalf("Run = %v", err)
+				}
+			case <-time.After(StopTimeout):
+				t.Fatal("Run didn't return within 10s")
+			}
+			if d := time.Since(begin); d > 3*time.Second {
+				t.Errorf("shutdown took %v", d)
+			}
+			if transport == server.TransportTCP {
+				if _, err := wire.ReadFrame(s, maxFrame); !errors.Is(err, io.EOF) {
+					t.Errorf("after GoAway: %v, want EOF", err)
+				}
+			}
+		})
+	}
+}
+
+// Until the SQLite store exists, STORAGE=sqlite (the default) fails
+// clearly when the app builds its broker.
+func TestSQLiteNotYetAvailable(t *testing.T) {
+	c := testConfig(t)
+	c.Storage = config.StorageSQLite
+	_, err := New(c, nil, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), `STORAGE "sqlite"`) || !strings.Contains(err.Error(), "STORAGE=memory") {
+		t.Fatalf("New = %v", err)
+	}
+	// A caller-provided handler needs no store.
+	if _, err := New(c, panicOnP{}, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("New with a handler = %v", err)
+	}
+}
+
+// fakeDrainer records Shutdown and returns err.
+type fakeDrainer struct {
+	err      error
+	deadline time.Duration
+	called   bool
+}
+
+func (d *fakeDrainer) Shutdown(ctx context.Context) error {
+	d.called = true
+	if dl, ok := ctx.Deadline(); ok {
+		d.deadline = time.Until(dl)
+	}
+	return d.err
+}
+
+// R-26, F-005: shutdown drains the handler first, bounded by the drain
+// timeout (capped by the stop timeout), and goes on when the drain runs
+// out of time.
+func TestTwoPhaseShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		drainErr  error
+		drain     time.Duration
+		stop      time.Duration
+		wantBelow time.Duration
+	}{
+		{"drained", nil, 8 * time.Second, 10 * time.Second, 8 * time.Second},
+		{"drain timed out", context.DeadlineExceeded, 8 * time.Second, 10 * time.Second, 8 * time.Second},
+		{"stop timeout caps the drain", nil, 8 * time.Second, time.Second, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &syncBuffer{}
+			d := &fakeDrainer{err: tc.drainErr}
+			served := make(chan struct{})
+			l := &fakeListener{serve: func(ctx context.Context) error {
+				close(served)
+				<-ctx.Done()
+				if !d.called {
+					t.Error("listeners stopped before the drain")
+				}
+				return nil
+			}}
+			a := &App{log: slog.New(slog.NewTextHandler(logs, nil)), stopTimeout: tc.stop, drainTimeout: tc.drain,
+				drainer: d, ready: make(chan struct{}), listeners: []Listener{l}}
+			ctx, cancel := context.WithCancel(context.Background())
+			res := make(chan error, 1)
+			go func() { res <- a.Run(ctx) }()
+			<-served
+			cancel()
+			if err := <-res; err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			if !d.called || d.deadline > tc.wantBelow || d.deadline < tc.wantBelow-time.Second {
+				t.Errorf("drain called %v with %v left, want about %v", d.called, d.deadline, tc.wantBelow)
+			}
+			warned := strings.Contains(logs.String(), "still in flight")
+			if warned != (tc.drainErr != nil) {
+				t.Errorf("drain warning logged = %v:\n%s", warned, logs)
+			}
+		})
+	}
+}
+
+// The app adopts a caller's handler as its drainer when it has Shutdown.
+func TestDrainerFromHandler(t *testing.T) {
+	h := &server.SessionHandler{}
+	a, err := New(testConfig(t), h, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.drainer != h || a.broker != nil || a.drainTimeout != server.DrainTimeout {
+		t.Fatalf("drainer %v, broker %v, drain timeout %v", a.drainer, a.broker, a.drainTimeout)
+	}
+	if a2, err := New(testConfig(t), panicOnP{}, nil); err != nil || a2.drainer != nil {
+		t.Fatalf("a handler without Shutdown became a drainer: %v", err)
+	}
+}

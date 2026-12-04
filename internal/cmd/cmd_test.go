@@ -173,9 +173,12 @@ func TestUnknownCommandExits1(t *testing.T) {
 	}
 }
 
+// serverEnv runs the server on free ports with the in-memory store (the
+// SQLite store, the default, arrives with plan set 5).
 func serverEnv(t *testing.T) map[string]string {
 	return map[string]string{
 		"HOME": t.TempDir(), "TCP_PORT": "0", "QUIC_PORT": "0", "MCP_HTTP": "false", "LOG_LEVEL": "debug",
+		"STORAGE": "memory",
 	}
 }
 
@@ -239,6 +242,17 @@ func TestServerBindFailureExits1(t *testing.T) {
 	env["TCP_PORT"] = strconv.Itoa(busy.Addr().(*net.TCPAddr).Port)
 	code, _, errOut := run(t, context.Background(), env)
 	if code != 1 || !strings.Contains(errOut, "Error: starting the server") {
+		t.Errorf("exit %d, stderr:\n%s", code, errOut)
+	}
+}
+
+// TestServerSQLiteNotYetExits1: until the SQLite store exists, the default
+// STORAGE=sqlite fails clearly instead of silently using memory.
+func TestServerSQLiteNotYetExits1(t *testing.T) {
+	env := serverEnv(t)
+	delete(env, "STORAGE")
+	code, _, errOut := run(t, context.Background(), env)
+	if code != 1 || !strings.Contains(errOut, `Error: STORAGE "sqlite"`) || !strings.Contains(errOut, "STORAGE=memory") {
 		t.Errorf("exit %d, stderr:\n%s", code, errOut)
 	}
 }
