@@ -4,10 +4,12 @@ package e2e
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,20 +28,58 @@ func TestMain(m *testing.M) {
 }
 
 func runMain(m *testing.M) int {
+	flag.Parse()
+	if testing.Short() {
+		// Every e2e test skips without the binary; don't pay for the build.
+		return m.Run()
+	}
 	dir, err := os.MkdirTemp("", "goi-e2e-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "e2e:", err)
 		return 1
 	}
 	defer os.RemoveAll(dir)
-	goiBin = filepath.Join(dir, "goi")
-	build := exec.Command("go", "build", "-o", goiBin, "github.com/hop-/goi")
+	bin := filepath.Join(dir, "goi")
+	build := exec.Command(goTool(), "build", "-o", bin, "github.com/hop-/goi")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "e2e: building goi: %v\n%s", err, out)
 		return 1
 	}
+	goiBin = bin
 	return m.Run()
+}
+
+// goTool returns the go command of the toolchain running the tests (from
+// $GOROOT, else runtime.GOROOT()), so the binary is built by the same Go
+// as the test, not whichever go is first on PATH. It falls back to "go".
+func goTool() string {
+	root := os.Getenv("GOROOT")
+	if root == "" {
+		// The test binary's own toolchain is the one wanted here; go test
+		// doesn't set $GOROOT, and the deprecation is about binaries copied
+		// to other machines, which a test binary isn't.
+		//lint:ignore SA1019 see above
+		root = runtime.GOROOT()
+	}
+	if root != "" {
+		p := filepath.Join(root, "bin", "go")
+		if runtime.GOOS == "windows" {
+			p += ".exe"
+		}
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return "go"
+}
+
+// requireBinary skips t when TestMain built no binary (-short).
+func requireBinary(t *testing.T) {
+	t.Helper()
+	if goiBin == "" {
+		t.Skip("e2e: skipped with -short (no goi binary built)")
+	}
 }
 
 // server is a goi process on a data directory.
@@ -53,6 +93,7 @@ type server struct {
 // client connects.
 func startServer(t *testing.T, dir string) *server {
 	t.Helper()
+	requireBinary(t)
 	port := testutil.FreeTCPPort(t)
 	logf, err := os.Create(filepath.Join(dir, fmt.Sprintf("server-%d.log", port)))
 	if err != nil {

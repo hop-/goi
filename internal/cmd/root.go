@@ -93,6 +93,10 @@ func execute(ctx context.Context, args []string, env func(string) string, stdout
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Restore the default signal behaviour once the first signal (or the
+	// parent context) cancels ctx, so a second SIGINT or SIGTERM during a
+	// slow shutdown terminates the process instead of being swallowed.
+	context.AfterFunc(ctx, stop)
 
 	root := newRootCmd(&cfg)
 	root.SetArgs(args)
