@@ -93,14 +93,7 @@ func (f *clientFlags) run(cmd *cobra.Command, extra time.Duration, fn func(ctx c
 	}
 	ctx, cancel := context.WithTimeout(cmd.Context(), f.timeout+extra)
 	defer cancel()
-	var opts []client.Option
-	if f.cfg.CAFile != "" {
-		opts = append(opts, client.WithCAFile(f.cfg.CAFile))
-	}
-	if f.cfg.Insecure {
-		opts = append(opts, client.WithInsecureSkipVerify())
-	}
-	c, err := client.Dial(ctx, f.cfg.URL, opts...)
+	c, err := client.Dial(ctx, f.cfg.URL, clientOptions(f.cfg)...)
 	if err != nil {
 		return dialHint(err)
 	}
@@ -110,6 +103,19 @@ func (f *clientFlags) run(cmd *cobra.Command, extra time.Duration, fn func(ctx c
 		}
 	}()
 	return fn(ctx, c)
+}
+
+// clientOptions returns the dial options of the client settings in cfg
+// (--ca-file, --insecure).
+func clientOptions(cfg *config.Config) []client.Option {
+	var opts []client.Option
+	if cfg.CAFile != "" {
+		opts = append(opts, client.WithCAFile(cfg.CAFile))
+	}
+	if cfg.Insecure {
+		opts = append(opts, client.WithInsecureSkipVerify())
+	}
+	return opts
 }
 
 // dialHint adds a hint to a certificate verification failure.

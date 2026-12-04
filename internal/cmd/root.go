@@ -66,6 +66,7 @@ func newRootCmd(cfg *config.Config) *cobra.Command {
 		newVersionCmd(),
 		newDocsCmd(),
 		newHealthcheckCmd(cfg),
+		newMCPCmd(cfg),
 		newClientCmd(cfg),
 		newUtilsCmd(cfg),
 	)
