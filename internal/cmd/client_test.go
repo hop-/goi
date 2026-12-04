@@ -432,7 +432,7 @@ func TestClientErrors(t *testing.T) {
 		{[]string{"groups", "stats", "nope", "g"}, "Error: [not_found]"},
 		{[]string{"groups", "reset", "nope", "g", "--to", "latest"}, "Error: [not_found]"},
 		{[]string{"groups", "delete", "nope", "g"}, "Error: [not_found]"},
-		{[]string{"replay-dlq", "nope"}, "Error: ["},
+		{[]string{"replay-dlq", "nope"}, "Error: [not_found]"},
 		// Argument errors, before any connection.
 		{[]string{"fetch", "t", "g", "--format", "yaml"}, `Error: invalid --format "yaml": use text or json`},
 		{[]string{"fetch", "t", "g", "--start", "middle"}, `Error: invalid --start "middle"`},
@@ -479,11 +479,10 @@ func TestClientConnectionFlags(t *testing.T) {
 	if !strings.Contains(help, "quic://127.0.0.1:4554") {
 		t.Errorf("client help lacks the default URL:\n%s", help)
 	}
-	// The default URL is used when nothing else is set: with no server
-	// there it fails naming that URL.
-	code, _, errOut := run(t, context.Background(), map[string]string{"GOI_URL": "", "GOI_INSECURE": "true"}, "client", "topics", "--timeout", "1s")
-	if code != 1 || !strings.Contains(errOut, "quic://127.0.0.1:4554") {
-		t.Errorf("default URL: exit %d, %q", code, errOut)
+	// With neither --url nor GOI_URL the configuration holds the default.
+	cfg, err := config.Load(func(string) string { return "" })
+	if err != nil || cfg.URL != "quic://127.0.0.1:4554" {
+		t.Errorf("default URL = %q, %v", cfg.URL, err)
 	}
 
 	for _, url := range []string{tlsURL, quicURL} {

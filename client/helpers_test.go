@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,24 +58,23 @@ func startServer(t *testing.T, tlsOn bool, mutate func(*config.Config)) *testSer
 	for _, l := range a.Listeners() {
 		ts.urls[l.Transport()] = l.Transport() + "://" + l.Addr().String()
 	}
-	stopped := false
-	ts.stop = func() {
-		if stopped {
-			return
-		}
-		stopped = true
-		cancel()
-		select {
-		case err := <-res:
-			if err != nil {
-				t.Errorf("server Run = %v", err)
-			}
-		case <-time.After(15 * time.Second):
-			t.Error("server didn't stop within 15s")
-		}
-	}
+	var once sync.Once
+	ts.stop = func() { once.Do(func() { stopServer(t, cancel, res) }) }
 	t.Cleanup(ts.stop)
 	return ts
+}
+
+// stopServer cancels a server's Run and waits for it to return.
+func stopServer(t *testing.T, cancel context.CancelFunc, res <-chan error) {
+	cancel()
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Errorf("server Run = %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Error("server didn't stop within 15s")
+	}
 }
 
 // dial connects to url and closes the client with the test.

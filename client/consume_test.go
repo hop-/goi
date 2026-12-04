@@ -3,11 +3,13 @@ package client
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	goiv1 "github.com/hop-/goi/api/goi/v1"
 	"github.com/hop-/goi/internal/config"
 	"github.com/hop-/goi/internal/server"
 )
@@ -187,5 +189,59 @@ func TestConsumeHandlerPanicNacks(t *testing.T) {
 	again, err := c.Fetch(ctx, "p", "g", FetchOptions{})
 	if err != nil || len(again) != 1 || again[0].DeliveryCount != 2 {
 		t.Errorf("after the panic = %+v, %v; want the delivery nacked and redelivered", again, err)
+	}
+}
+
+// Consume's Start applies to the group it creates: StartLatest skips
+// messages published before Consume began.
+func TestConsumeStartLatest(t *testing.T) {
+	ts := startServer(t, false, func(c *config.Config) { c.QUIC = false })
+	c := dial(t, ts.urls[server.TransportTCP])
+	ctx := testCtx(t)
+	if _, err := c.Publish(ctx, "news", Message{Payload: []byte("old")}); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	got := make(chan string, 4)
+	errc := make(chan error, 1)
+	go func() {
+		errc <- c.Consume(cctx, "news", "late", func(_ context.Context, d Delivery) error {
+			got <- string(d.Payload)
+			return nil
+		}, ConsumeOptions{Start: StartLatest, Wait: 200 * time.Millisecond})
+	}()
+	// Publish until the group exists and has seen the new message.
+	deadline := time.After(10 * time.Second)
+	for {
+		if _, err := c.Publish(ctx, "news", Message{Payload: []byte("new")}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case p := <-got:
+			if p != "new" {
+				t.Fatalf("Consume with StartLatest delivered %q", p)
+			}
+			cancel()
+			if err := <-errc; err != nil {
+				t.Fatalf("Consume = %v", err)
+			}
+			return
+		case <-time.After(100 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("nothing consumed")
+		}
+	}
+}
+
+// A lost connection ends Consume with an error matching ErrUnavailable.
+func TestConsumeConnectionLost(t *testing.T) {
+	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
+		readRequest(t, conn) // the first fetch; then drop the connection
+	})
+	c := dial(t, f.url)
+	err := c.Consume(testCtx(t), "t", "g", func(context.Context, Delivery) error { return nil }, ConsumeOptions{})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Errorf("Consume = %v, want ErrUnavailable", err)
 	}
 }

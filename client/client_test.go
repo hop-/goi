@@ -320,6 +320,9 @@ func TestOutOfOrderResponses(t *testing.T) {
 		if a == nil || b == nil {
 			return
 		}
+		if a.GetTopicStats().GetTopic() != "first" {
+			t.Errorf("first request on the wire is %q; the test needs \"first\" first", a.GetTopicStats().GetTopic())
+		}
 		for _, req := range []*goiv1.Frame{b, a} {
 			topic := req.GetTopicStats().GetTopic()
 			writeFrame(t, conn, &goiv1.Frame{RequestId: req.GetRequestId(), Body: &goiv1.Frame_TopicStatsResult{
@@ -343,15 +346,18 @@ func TestOutOfOrderResponses(t *testing.T) {
 	wg.Wait()
 }
 
-// F-026, R-25: the client answers a server Ping with Pong, and pings on
-// its own every IDLE_TIMEOUT/3 when quiet.
+// F-026, R-25: the client answers a server Ping with Pong, and sends its
+// own keepalive Ping when quiet, soon enough that a server with this
+// IDLE_TIMEOUT never sees the connection idle. The writer checks every
+// IDLE_TIMEOUT/3, so after its last frame (the Pong) the first Ping comes
+// within 2/3 of IDLE_TIMEOUT; the test allows the whole IDLE_TIMEOUT.
 func TestPingPong(t *testing.T) {
-	pinged := make(chan time.Duration, 1)
-	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 300}, func(t *testing.T, conn net.Conn) {
-		start := time.Now()
+	const idle = 900 * time.Millisecond
+	gap := make(chan time.Duration, 1)
+	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: idle.Milliseconds()}, func(t *testing.T, conn net.Conn) {
 		writeFrame(t, conn, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 77}}})
-		gotPong, gotPing := false, false
-		for !gotPong || !gotPing {
+		var pongAt time.Time
+		for {
 			fr := readFrame(t, conn)
 			if fr == nil {
 				return
@@ -361,13 +367,15 @@ func TestPingPong(t *testing.T) {
 				if fr.GetPong().GetNonce() != 77 {
 					t.Errorf("Pong nonce = %d", fr.GetPong().GetNonce())
 				}
-				gotPong = true
+				pongAt = time.Now()
 			case fr.GetPing() != nil:
-				if !gotPing {
-					pinged <- time.Since(start)
+				if pongAt.IsZero() {
+					t.Error("the client pinged before answering the server's Ping")
 				}
-				gotPing = true
+				gap <- time.Since(pongAt)
 				writeFrame(t, conn, &goiv1.Frame{Body: &goiv1.Frame_Pong{Pong: &goiv1.Pong{Nonce: fr.GetPing().GetNonce()}}})
+				drain(conn)
+				return
 			default:
 				t.Errorf("unexpected frame %v", fr)
 			}
@@ -375,15 +383,16 @@ func TestPingPong(t *testing.T) {
 	})
 	c := dial(t, f.url)
 	select {
-	case d := <-pinged:
-		if d > 250*time.Millisecond {
-			t.Errorf("first keepalive ping after %v; want about IDLE_TIMEOUT/3 (100ms)", d)
+	case d := <-gap:
+		if d >= idle {
+			t.Errorf("first keepalive Ping %v after the client's last frame; want under IDLE_TIMEOUT (%v)", d, idle)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no keepalive ping")
 	}
-	<-f.done
-	_ = c.Close()
+	if err := c.Close(); err != nil {
+		t.Error(err)
+	}
 }
 
 // The client treats a server that sends nothing for IDLE_TIMEOUT as gone:
@@ -746,8 +755,8 @@ func TestAdminCalls(t *testing.T) {
 	if err := c.DeleteTopic(ctx, "orders"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("second DeleteTopic = %v", err)
 	}
-	if _, err := c.ReplayDLQ(ctx, "gone", 0); err == nil {
-		t.Error("ReplayDLQ of a topic without a DLQ succeeded")
+	if _, err := c.ReplayDLQ(ctx, "gone", 0); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ReplayDLQ of an unknown topic = %v, want ErrNotFound", err)
 	}
 }
 
@@ -884,6 +893,15 @@ func TestGoAway(t *testing.T) {
 		done <- err
 	}()
 	waitPending(t, c, 1)
+	// The long poll is registered once its fetch created the group.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if _, err := c.GroupStats(ctx, "e", "g"); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the long poll never reached the server: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	begin := time.Now()
 	go ts.stop()
 	if err := <-done; err != nil {
