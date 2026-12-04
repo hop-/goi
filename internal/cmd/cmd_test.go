@@ -18,6 +18,7 @@ import (
 
 	"github.com/hop-/goi/internal/config"
 	"github.com/hop-/goi/internal/docs"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
 
@@ -66,8 +67,8 @@ func TestVersionJSON(t *testing.T) {
 	if !ok || len(wp) != 1 || wp[0] != float64(1) {
 		t.Errorf("wireProtocol = %v", got["wireProtocol"])
 	}
-	if _, ok := got["mcpProtocol"]; ok {
-		t.Errorf("mcpProtocol present before the MCP server exists: %v", got["mcpProtocol"])
+	if want := mcp.SupportedProtocolVersions()[0]; got["mcpProtocol"] != want {
+		t.Errorf("mcpProtocol = %v, want %q (the newest MCP protocol version, F-017)", got["mcpProtocol"], want)
 	}
 }
 
