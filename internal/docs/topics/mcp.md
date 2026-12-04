@@ -62,8 +62,9 @@ authentication yet. Destructive tools carry `destructiveHint`.
   agents usually work in small batches.
 - A result also stops at `MCP_MAX_RESULT_BYTES` (1 MiB) of message bytes
   (payload + headers), always holding at least one message. Fetch the
-  rest with another call. Through `goi mcp`, deliveries over the cap are
-  given back at once (they count as an attempt).
+  rest with another call. Through `goi mcp`, a fetch reads one message
+  at a time until the cap; the one message that would pass it is given
+  back at once (that attempt counts toward `max_deliver`).
 
 ## Errors
 

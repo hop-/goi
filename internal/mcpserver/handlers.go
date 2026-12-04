@@ -271,11 +271,12 @@ func (s *Server) fetchUntilDrain(ctx context.Context, req FetchRequest) ([]Deliv
 	return ds, err
 }
 
-// release gives back deliveries a fetch result had no room for, so they
-// are delivered again at once instead of after their ack wait. This
-// happens only with a backend that can't bound the fetch by bytes itself
-// (the stdio bridge: the wire protocol has no byte bound per request). A
-// failure is logged: the deliveries then come back after their ack wait.
+// release gives back deliveries a fetch result has no room for, so they
+// are delivered again at once instead of after their ack wait. Both
+// backends bound a fetch by FetchRequest.MaxBytes themselves (the remote
+// one gives back at most one delivery per call), so this is a fallback for
+// a backend that returns more. A failure is logged: the deliveries then
+// come back after their ack wait.
 func (s *Server) release(ctx context.Context, topic, group string, ds []Delivery) {
 	items := make([]AckItem, len(ds))
 	for i, d := range ds {

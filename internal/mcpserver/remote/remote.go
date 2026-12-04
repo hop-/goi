@@ -25,15 +25,37 @@ var _ mcpserver.Backend = (*Backend)(nil)
 // New returns the backend that calls c.
 func New(c *client.Client) *Backend { return &Backend{c: c} }
 
-// wrap returns a client error as the tools expect it: the client's errors
-// already wrap the broker's sentinels, and a closed connection
-// (client.ErrClosed) is unavailable.
+// wrap returns a client error as the tools expect it. A server error
+// (*client.Error) reads "[code] message"; the tools add the code
+// themselves, so it becomes its message alone, still wrapping the
+// client error (and through it the broker's sentinel), so both transports
+// give the same text (R-31, R-34). A closed connection (client.ErrClosed)
+// is unavailable.
 func wrap(err error) error {
-	if err != nil && errors.Is(err, client.ErrClosed) && !errors.Is(err, broker.ErrUnavailable) {
+	if err == nil {
+		return nil
+	}
+	var ce *client.Error
+	if errors.As(err, &ce) {
+		return &serverError{err: ce}
+	}
+	if errors.Is(err, client.ErrClosed) && !errors.Is(err, broker.ErrUnavailable) {
 		return fmt.Errorf("%w: %w", broker.ErrUnavailable, err)
 	}
 	return err
 }
+
+// serverError is a server's error without the client's "[code] " prefix.
+type serverError struct{ err *client.Error }
+
+func (e *serverError) Error() string {
+	if len(e.err.SupportedVersions) > 0 {
+		return fmt.Sprintf("%s (supported versions: %v)", e.err.Message, e.err.SupportedVersions)
+	}
+	return e.err.Message
+}
+
+func (e *serverError) Unwrap() error { return e.err }
 
 func (b *Backend) Publish(ctx context.Context, topic string, msgs []mcpserver.NewMessage) ([]int64, error) {
 	cm := make([]client.Message, len(msgs))
@@ -44,18 +66,59 @@ func (b *Backend) Publish(ctx context.Context, topic string, msgs []mcpserver.Ne
 	return offs, wrap(err)
 }
 
-// Fetch delivers messages. req.MaxBytes is not sent: the wire protocol
-// bounds a fetch by the server's MAX_FETCH_BYTES only, and the tool trims
-// the result.
+// Fetch delivers messages. The wire protocol bounds a fetch by the
+// server's MAX_FETCH_BYTES only, so with req.MaxBytes set the backend
+// fetches one message at a time (the first with the wait, the rest
+// without) until req.Max deliveries or req.MaxBytes bytes are reached. The
+// one delivery that would pass the byte bound is given back at once (a
+// nack without delay): at most one per call, instead of every delivery
+// over the bound. Without req.MaxBytes it is one fetch of req.Max.
 func (b *Backend) Fetch(ctx context.Context, req mcpserver.FetchRequest) ([]mcpserver.Delivery, error) {
-	start := client.StartEarliest
+	opts := client.FetchOptions{Max: req.Max, Wait: req.Wait, Start: client.StartEarliest}
 	if req.Start == mcpserver.StartLatest {
-		start = client.StartLatest
+		opts.Start = client.StartLatest
 	}
-	ds, err := b.c.Fetch(ctx, req.Topic, req.Group, client.FetchOptions{Max: req.Max, Wait: req.Wait, Start: start})
-	if err != nil {
+	if req.MaxBytes <= 0 {
+		ds, err := b.c.Fetch(ctx, req.Topic, req.Group, opts)
+		if err != nil {
+			return nil, wrap(err)
+		}
+		return deliveries(ds), nil
+	}
+	opts.Max = 1
+	ds, err := b.c.Fetch(ctx, req.Topic, req.Group, opts)
+	if err != nil || len(ds) == 0 {
 		return nil, wrap(err)
 	}
+	out := deliveries(ds)
+	total := out[0].Size()
+	opts.Wait = 0
+	for len(out) < req.Max && total < req.MaxBytes {
+		ds, err := b.c.Fetch(ctx, req.Topic, req.Group, opts)
+		if err != nil || len(ds) == 0 {
+			// The deliveries so far are pending and must reach the
+			// caller; a later failure only ends the batch early.
+			break
+		}
+		d := deliveries(ds)[0]
+		if total+d.Size() > req.MaxBytes {
+			b.giveBack(ctx, req.Topic, req.Group, d)
+			break
+		}
+		out = append(out, d)
+		total += d.Size()
+	}
+	return out, nil
+}
+
+// giveBack makes a delivery the caller has no room for available again at
+// once. If that fails, it comes back after its ack wait anyway.
+func (b *Backend) giveBack(ctx context.Context, topic, group string, d mcpserver.Delivery) {
+	// The result is not needed and a failure is harmless (see above).
+	_, _ = b.c.Nack(ctx, topic, group, []client.AckItem{{Offset: d.Offset, DeliveryCount: d.DeliveryCount}}, client.NackOptions{})
+}
+
+func deliveries(ds []client.Delivery) []mcpserver.Delivery {
 	out := make([]mcpserver.Delivery, len(ds))
 	for i, d := range ds {
 		out[i] = mcpserver.Delivery{
@@ -67,7 +130,7 @@ func (b *Backend) Fetch(ctx context.Context, req mcpserver.FetchRequest) ([]mcps
 			AckDeadline:   d.AckDeadline,
 		}
 	}
-	return out, nil
+	return out
 }
 
 func items(in []mcpserver.AckItem) []client.AckItem {
