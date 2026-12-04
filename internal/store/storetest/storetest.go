@@ -457,19 +457,16 @@ func testIsolation(t *testing.T, s broker.Store) {
 	in.Payload[0] = 'X'
 	in.Headers["k"] = "changed"
 
-	out := readAll(t, s, "t")
-	out[0].Payload[1] = 'Y'
-	out[0].Headers["k"] = "mutated"
+	out := wantStored(t, "ReadRange", readAll(t, s, "t"))
+	out.Payload[1] = 'Y'
+	out.Headers["k"] = "mutated"
 	out2, err := s.ReadMessages(ctx, "t", []int64{1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	out2[0].Payload[2] = 'Z'
+	wantStored(t, "ReadMessages", out2).Payload[2] = 'Z'
 
-	m := readAll(t, s, "t")[0]
-	if !bytes.Equal(m.Payload, []byte("abc")) || m.Headers["k"] != "v" {
-		t.Fatalf("stored message changed through aliasing: %q %v", m.Payload, m.Headers)
-	}
+	wantStored(t, "ReadRange after outside mutation", readAll(t, s, "t"))
 
 	mustGroup(t, s, "t", "g", broker.StartEarliest)
 	set := pending(1, 1, base)
@@ -478,9 +475,26 @@ func testIsolation(t *testing.T, s broker.Store) {
 	}
 	set[1] = broker.PendingEntry{DeliveryCount: 9, Deadline: base}
 	g := getGroup(t, s, "t", "g")
+	if g.Pending == nil {
+		t.Fatalf("GetGroup returned a nil pending map: %+v", g)
+	}
 	g.Pending[1] = broker.PendingEntry{DeliveryCount: 8}
 	g.Pending[7] = broker.PendingEntry{}
 	eqPending(t, "pending after outside mutation", getGroup(t, s, "t", "g").Pending, pending(1, 1, base))
+}
+
+// wantStored fails unless msgs is exactly the message testIsolation
+// stored (payload "abc", header k=v), and returns it.
+func wantStored(t *testing.T, what string, msgs []broker.Message) broker.Message {
+	t.Helper()
+	if len(msgs) != 1 {
+		t.Fatalf("%s returned %d messages, want 1", what, len(msgs))
+	}
+	m := msgs[0]
+	if !bytes.Equal(m.Payload, []byte("abc")) || len(m.Headers) != 1 || m.Headers["k"] != "v" {
+		t.Fatalf("%s: stored message changed through aliasing or read back wrong: %q %v", what, m.Payload, m.Headers)
+	}
+	return m
 }
 
 func testCounts(t *testing.T, s broker.Store) {
