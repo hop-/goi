@@ -49,7 +49,8 @@ func newRootCmd(cfg *config.Config) *cobra.Command {
 		Example: `  goi                                 # run the server with the defaults
   goi --storage memory --tcp-port 5000 # in-memory storage, TCP on port 5000
   QUIC=false goi                      # settings from the environment
-  goi docs                            # built-in documentation topics`,
+  goi docs                            # built-in documentation topics
+  goi client topics                   # talk to a running server`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runServer(cmd, cfg)
@@ -64,6 +65,7 @@ func newRootCmd(cfg *config.Config) *cobra.Command {
 		newVersionCmd(),
 		newDocsCmd(),
 		newHealthcheckCmd(cfg),
+		newClientCmd(cfg),
 	)
 	return root
 }
