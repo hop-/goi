@@ -116,17 +116,21 @@ func checkFetch(req FetchRequest) (int, error) {
 	if req.Wait < 0 {
 		return 0, fmt.Errorf("%w: wait %s must not be negative", ErrInvalidArgument, req.Wait)
 	}
+	if req.MaxBytes < 0 {
+		return 0, fmt.Errorf("%w: max bytes %d must not be negative", ErrInvalidArgument, req.MaxBytes)
+	}
 	if req.Start != StartEarliest && req.Start != StartLatest {
 		return 0, fmt.Errorf("%w: unknown start %d", ErrInvalidArgument, req.Start)
 	}
 	return limit, nil
 }
 
-// fetchOnce runs one fetch attempt under the topic lock and persists its
-// changes in one store call. It also returns the group's earliest pending
+// fetchOnce runs one fetch attempt for req (at most limit deliveries)
+// under the topic lock and persists its changes in one store call. It also returns the group's earliest pending
 // deadline after the fetch (zero when nothing is pending), the next time
 // an expiry could make a message available.
-func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start, limit int) ([]Delivery, time.Time, error) {
+func (b *Broker) fetchOnce(ctx context.Context, req FetchRequest, limit int) ([]Delivery, time.Time, error) {
+	topic, group := req.Topic, req.Group
 	unlock := b.lockTopic(topic)
 	defer unlock()
 
@@ -135,7 +139,7 @@ func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start
 		return nil, time.Time{}, err
 	}
 	now := b.now()
-	g, err := b.store.GetOrCreateGroup(ctx, topic, group, start, now)
+	g, err := b.store.GetOrCreateGroup(ctx, topic, group, req.Start, now)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -148,6 +152,9 @@ func (b *Broker) fetchOnce(ctx context.Context, topic, group string, start Start
 	var out []Delivery
 	var bytes int64
 	budget := b.opts.MaxFetchBytes
+	if req.MaxBytes > 0 {
+		budget = min(budget, req.MaxBytes)
+	}
 	full := func(size int64) bool { return len(out) > 0 && bytes+size > budget }
 	expiredLeft := false // the byte budget stopped the expired pass
 

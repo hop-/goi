@@ -173,6 +173,11 @@ type FetchRequest struct {
 	Max   int           // 1–1,000; 0 means 1 (R-21)
 	Wait  time.Duration // 0 returns at once; capped at MaxWait (R-11)
 	Start Start         // for a new group only (R-9)
+	// MaxBytes lowers the result's byte bound (R-21) below
+	// Options.MaxFetchBytes for this call; 0 keeps MaxFetchBytes. At least
+	// one message is still returned when one is available. MCP uses it for
+	// MCP_MAX_RESULT_BYTES (R-33).
+	MaxBytes int64
 }
 
 // AckItem names one delivery attempt in Ack, Nack and Extend (R-5): the

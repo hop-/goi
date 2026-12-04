@@ -26,7 +26,7 @@ func (b *Broker) fetchWait(ctx context.Context, req FetchRequest, limit int, wai
 	var timeout <-chan time.Time
 	for {
 		woken := ts.wait()
-		out, wake, err := b.fetchOnce(ctx, req.Topic, req.Group, req.Start, limit)
+		out, wake, err := b.fetchOnce(ctx, req, limit)
 		if err != nil || len(out) > 0 || wait <= 0 {
 			return out, err
 		}
@@ -43,7 +43,7 @@ func (b *Broker) fetchWait(ctx context.Context, req FetchRequest, limit int, wai
 		case <-timeout:
 			// One last look, so a wake-up that raced with the timeout
 			// isn't lost.
-			out, _, err := b.fetchOnce(ctx, req.Topic, req.Group, req.Start, limit)
+			out, _, err := b.fetchOnce(ctx, req, limit)
 			if err != nil && ctx.Err() != nil {
 				return nil, nil // the wait is over anyway: an empty result
 			}

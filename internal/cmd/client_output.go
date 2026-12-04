@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,26 +10,15 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
-	"unicode/utf8"
 
 	"github.com/hop-/goi/client"
-)
-
-// Payload encodings in output (the MCP rule R-32, so the CLI and MCP print
-// messages the same way).
-const (
-	encodingText   = "text"
-	encodingBase64 = "base64"
+	"github.com/hop-/goi/internal/payload"
 )
 
 // encodePayload returns b as text when it is valid UTF-8, else as base64,
-// with the encoding used.
-func encodePayload(b []byte) (string, string) {
-	if utf8.Valid(b) {
-		return string(b), encodingText
-	}
-	return base64.StdEncoding.EncodeToString(b), encodingBase64
-}
+// with the encoding used: the MCP rule R-32 (payload.Encode), so the CLI
+// and MCP print messages the same way.
+func encodePayload(b []byte) (string, string) { return payload.Encode(b) }
 
 // timeJSON formats a time for JSON output: RFC 3339 in UTC with
 // milliseconds, or "" for the zero time.
@@ -151,15 +139,15 @@ func printMessages(w io.Writer, format string, ms []client.StoredMessage) error 
 }
 
 // printBody prints a message's headers (sorted) and payload, indented.
-func printBody(w io.Writer, headers map[string]string, payload []byte) error {
+func printBody(w io.Writer, headers map[string]string, body []byte) error {
 	for _, k := range slices.Sorted(maps.Keys(headers)) {
 		if _, err := fmt.Fprintf(w, "  header %s=%s\n", k, headers[k]); err != nil {
 			return err
 		}
 	}
-	p, enc := encodePayload(payload)
+	p, enc := encodePayload(body)
 	label := "payload"
-	if enc == encodingBase64 {
+	if enc == payload.Base64 {
 		label = "payload (base64)"
 	}
 	_, err := fmt.Fprintf(w, "  %s %s\n", label, p)
