@@ -1,0 +1,170 @@
+// goi wire protocol v1: the frame envelope and the connection-level
+// messages (spec §4.2, §4.3, §4.5).
+//
+// Wire format: every frame is a 4-byte big-endian length n followed by n
+// bytes of a Frame (R-23). n = 0 is invalid; n > MAX_FRAME_BYTES closes the
+// connection.
+//
+// Compatibility rules (spec §4.6):
+//   - Field numbers are never reused, in any message. A removed field's
+//     number and name go into a `reserved` statement.
+//   - `buf breaking` against master starts once v1 is tagged.
+//
+// Frame.body field-number ranges:
+//   1        request_id (not part of the oneof)
+//   2–15     connection-level messages (one-byte tags); 8–15 free for later
+//            control messages
+//   16–63    requests (broker.proto); 33–63 free for later requests
+//   64–127   responses (broker.proto); 78–127 free for later responses
+//   128+     reserved for extensions of later protocol versions
+syntax = "proto3";
+
+package goi.v1;
+
+import "goi/v1/broker.proto";
+
+option go_package = "github.com/hop-/goi/api/goi/v1;goiv1";
+
+// ProtocolVersion lists the wire protocol versions. Hello and Welcome carry
+// the number as a plain uint32 so a server can name versions it doesn't
+// know; this enum documents them for code generation.
+enum ProtocolVersion {
+  PROTOCOL_VERSION_UNSPECIFIED = 0;
+  // Version 1: this schema.
+  PROTOCOL_VERSION_1 = 1;
+}
+
+// Frame is the envelope of every message on a connection (R-23). A
+// response or Error echoes the request_id of its request; Ping, Pong and
+// GoAway use request_id 0, and so do Hello and Welcome.
+message Frame {
+  // Chosen by the client, unique among its outstanding requests (R-24).
+  uint64 request_id = 1;
+
+  oneof body {
+    // Connection-level messages, 2–15.
+    Hello hello = 2;
+    Welcome welcome = 3;
+    Error error = 4;
+    Ping ping = 5;
+    Pong pong = 6;
+    GoAway go_away = 7;
+
+    // Requests, 16–63 (spec §4.4).
+    Publish publish = 16;
+    Fetch fetch = 17;
+    Ack ack = 18;
+    Nack nack = 19;
+    Extend extend = 20;
+    Peek peek = 21;
+    ListTopics list_topics = 22;
+    TopicStats topic_stats = 23;
+    ListGroups list_groups = 24;
+    GroupStats group_stats = 25;
+    CreateTopic create_topic = 26;
+    UpdateTopic update_topic = 27;
+    DeleteTopic delete_topic = 28;
+    PurgeTopic purge_topic = 29;
+    ResetGroup reset_group = 30;
+    DeleteGroup delete_group = 31;
+    ReplayDLQ replay_dlq = 32;
+
+    // Responses, 64–127 (spec §4.4).
+    PublishResult publish_result = 64;
+    FetchResult fetch_result = 65;
+    AckResult ack_result = 66;
+    NackResult nack_result = 67;
+    ExtendResult extend_result = 68;
+    PeekResult peek_result = 69;
+    TopicList topic_list = 70;
+    TopicStatsResult topic_stats_result = 71;
+    GroupList group_list = 72;
+    GroupStatsResult group_stats_result = 73;
+    TopicInfo topic_info = 74;
+    GroupInfo group_info = 75;
+    Empty empty = 76;
+    ReplayResult replay_result = 77;
+  }
+}
+
+// Hello is the client's first frame (R-28).
+message Hello {
+  // The wire protocol version the client speaks (ProtocolVersion).
+  uint32 protocol_version = 1;
+  string client_name = 2;
+  string client_version = 3;
+  // Passed to the server's Authorizer; ignored by allow-all (D3).
+  string auth_token = 4;
+  // Payload compressions the client supports, in preference order.
+  // "none" is always supported.
+  repeated string compressions = 5;
+}
+
+// Welcome is the server's answer to an accepted Hello (R-28).
+message Welcome {
+  uint32 protocol_version = 1;
+  string server_version = 2;
+  string session_id = 3;
+  // The compression the server picked from Hello.compressions.
+  string compression = 4;
+  int64 max_message_bytes = 5;
+  int64 max_frame_bytes = 6;
+  int64 idle_timeout_ms = 7;
+}
+
+// ErrorCode is the error code of spec §4.5, shared with the MCP surface.
+// Its text form is the lower-case name without the prefix
+// (ERROR_CODE_NOT_FOUND = "not_found").
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_NOT_FOUND = 1;
+  ERROR_CODE_ALREADY_EXISTS = 2;
+  ERROR_CODE_INVALID_NAME = 3;
+  ERROR_CODE_INVALID_ARGUMENT = 4;
+  ERROR_CODE_LIMIT_EXCEEDED = 5;
+  ERROR_CODE_PERMISSION_DENIED = 6;
+  ERROR_CODE_UNSUPPORTED_PROTOCOL = 7;
+  ERROR_CODE_UNAVAILABLE = 8;
+  ERROR_CODE_CANCELLED = 9;
+  ERROR_CODE_INTERNAL = 10;
+}
+
+// Error answers a request that failed, or a failed handshake (request_id
+// 0).
+message Error {
+  ErrorCode code = 1;
+  // "action: cause; hint", as cachydb writes them.
+  string message = 2;
+  map<string, string> details = 3;
+  // Set with ERROR_CODE_UNSUPPORTED_PROTOCOL: the versions the server
+  // accepts.
+  repeated uint32 supported_versions = 4;
+}
+
+// Ping asks the peer for a Pong with the same nonce (R-25).
+message Ping {
+  uint64 nonce = 1;
+}
+
+// Pong answers a Ping (R-25).
+message Pong {
+  uint64 nonce = 1;
+}
+
+// GoAwayReason says why the server is closing the connection.
+enum GoAwayReason {
+  GO_AWAY_REASON_UNSPECIFIED = 0;
+  // The server is shutting down; requests in flight finish (R-26).
+  GO_AWAY_REASON_SHUTTING_DOWN = 1;
+  // A frame length exceeded MAX_FRAME_BYTES (R-23).
+  GO_AWAY_REASON_FRAME_TOO_LARGE = 2;
+  // No frame arrived for IDLE_TIMEOUT (R-25).
+  GO_AWAY_REASON_IDLE_TIMEOUT = 3;
+}
+
+// GoAway tells the client the connection is ending: it fails new requests
+// with unavailable and closes (R-26).
+message GoAway {
+  GoAwayReason reason = 1;
+  string message = 2;
+}

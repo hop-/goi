@@ -5,8 +5,9 @@ OUT_DIR     ?= bin
 VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null)
 STATICCHECK ?= honnef.co/go/tools/cmd/staticcheck@v0.8.2
 COVER_OUT   ?= cover.out
+BUF         ?= github.com/bufbuild/buf/cmd/buf@v1.76.0
 
-.PHONY: all build test lint cover clean
+.PHONY: all build test lint cover proto proto-check clean
 
 all: lint test build
 
@@ -27,6 +28,17 @@ lint:
 cover:
 	$(GO) test -race -coverprofile=$(COVER_OUT) ./...
 	sh scripts/coverage-gate.sh $(COVER_OUT)
+
+# Regenerate api/goi/v1 from proto/ (buf.gen.yaml). buf is pinned and run
+# with "go run" so it stays out of go.mod; protoc-gen-go is the version in
+# go.mod.
+proto:
+	$(GO) run $(BUF) lint
+	$(GO) run $(BUF) generate
+
+# What CI checks: the schema lints and the committed code is up to date.
+proto-check: proto
+	git diff --exit-code api/
 
 clean:
 	$(GO) clean

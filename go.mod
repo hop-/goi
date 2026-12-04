@@ -6,6 +6,7 @@ require (
 	github.com/quic-go/quic-go v0.66.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
+	google.golang.org/protobuf v1.36.12
 )
 
 require (

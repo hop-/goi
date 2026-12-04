@@ -5,6 +5,7 @@
 # - test: go test -race on the go.mod Go version and the current stable Go.
 # - coverage: every package at or above 80% statement coverage
 #   (scripts/coverage-gate.sh; excludes api/goi/v1, examples/* and main).
+# - proto: buf lint, and buf generate reproduces the committed api/goi/v1.
 #
 # The same commands are the Makefile's lint, test and cover targets; change
 # both together. Longer fuzzing runs in nightly.yml.
@@ -65,6 +66,31 @@ jobs:
 
       - name: go.mod and go.sum are tidy
         run: go mod tidy -diff
+
+  proto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      # buf is pinned and run with "go run", as in the Makefile's proto
+      # target; change both together.
+      - name: buf lint
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.76.0 lint
+
+      - name: Generated code is up to date
+        run: |
+          go run github.com/bufbuild/buf/cmd/buf@v1.76.0 generate
+          git diff --exit-code api/
 
   test:
     name: test (go ${{ matrix.go }})
