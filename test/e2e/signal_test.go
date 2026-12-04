@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// TestSIGTERMExitsZero (AC-6, R-36's shutdown path): a real SIGTERM to the
+// TestSIGTERMExitsZero (AC-6): a real SIGTERM to the
 // built binary, serving on the default SQLite storage with a client
 // connected, stops every listener and the process exits 0 within 10 s.
 // docker stop relies on this.
