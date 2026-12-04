@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -124,7 +125,10 @@ func timeout() (context.Context, context.CancelFunc) {
 // TestR12KillLosesNoAcknowledgedPublish (R-12, AC-17): a goi process
 // killed with SIGKILL while a producer publishes keeps every publish it
 // acknowledged, every ack, and the in-flight deliveries, which are
-// redelivered after the restart once their deadline has passed.
+// redelivered after the restart once their deadline has passed. SIGKILL
+// keeps the OS page cache, so this proves each acknowledged write was
+// committed before its ack, not that it reached the disk (fsync, from
+// synchronous=FULL, is pinned by the store's pragma test instead).
 func TestR12KillLosesNoAcknowledgedPublish(t *testing.T) {
 	dir := t.TempDir()
 	srv := startServer(t, dir)
@@ -227,6 +231,18 @@ func TestR12KillLosesNoAcknowledgedPublish(t *testing.T) {
 			stored[m.Offset] = string(m.Payload)
 		}
 		from = msgs[len(msgs)-1].Offset + 1
+	}
+	// Offsets stay gapless across the kill, and every stored message is
+	// one the producers sent (a publish cut off by the kill is either
+	// fully stored or absent).
+	for off := int64(1); off <= int64(len(stored)); off++ {
+		p, ok := stored[off]
+		if !ok {
+			t.Fatalf("offset %d missing: stored offsets are not contiguous from 1 (%d stored)", off, len(stored))
+		}
+		if !strings.HasPrefix(p, "batch-") && !strings.HasPrefix(p, "live-") {
+			t.Errorf("offset %d holds %q, which no producer sent", off, p)
+		}
 	}
 	for off, payload := range acked {
 		if got, ok := stored[off]; !ok || got != payload {

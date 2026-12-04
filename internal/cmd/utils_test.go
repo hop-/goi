@@ -48,8 +48,8 @@ func seedStore(t *testing.T) string {
 		Set: map[int64]broker.PendingEntry{2: {DeliveryCount: 1, Deadline: at}, 1: {DeliveryCount: 1, Deadline: far}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplyGroupChange(ctx, broker.GroupChange{Topic: "orders", Group: "billing", Remove: []int64{1},
-		Set: map[int64]broker.PendingEntry{1: {DeliveryCount: 1, Deadline: far}}}); err != nil {
+	// Ack 1: only 2 (expired) stays pending.
+	if err := s.ApplyGroupChange(ctx, broker.GroupChange{Topic: "orders", Group: "billing", Remove: []int64{1}}); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -72,10 +72,6 @@ func TestUtilsStatsText(t *testing.T) {
 		}
 	}
 }
-
-// Note on the seed: the second change removes 1 and then sets it again in
-// the same change set; stores apply Set before Remove, so 1 is gone and
-// only 2 (expired) stays pending.
 
 func TestUtilsStatsJSON(t *testing.T) {
 	dir := seedStore(t)
@@ -132,6 +128,27 @@ func TestUtilsVerifyOK(t *testing.T) {
 	var rep sqlite.VerifyReport
 	if code != 0 || json.Unmarshal([]byte(out), &rep) != nil || !rep.OK || rep.Problems == nil || len(rep.Problems) != 0 {
 		t.Fatalf("json: exit %d, %q", code, out)
+	}
+}
+
+// verify checks without writing: a current-format goi.db keeps its bytes
+// (no upgrade, no journal change) once the store is closed.
+func TestUtilsVerifyLeavesFileUnchanged(t *testing.T) {
+	dir := seedStore(t)
+	path := filepath.Join(dir, "goi.db")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := run(t, context.Background(), nil, "utils", "verify", "-R", dir); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Error("verify changed goi.db")
 	}
 }
 
