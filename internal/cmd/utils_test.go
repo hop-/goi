@@ -1,0 +1,233 @@
+package cmd
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hop-/goi/internal/broker"
+	"github.com/hop-/goi/internal/store/sqlite"
+)
+
+// seedStore writes a small data directory: topic "orders" with 3 messages
+// and group "billing" (1 acked, 2 in flight, one of them expired), and an
+// empty topic "quiet". It returns the directory.
+func seedStore(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := sqlite.Open(ctx, dir, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	at := time.UnixMilli(1_760_000_000_000)
+	set := broker.TopicSettings{MaxAge: time.Hour, MaxMessages: 10, AckWait: 30 * time.Second, MaxDeliver: 5}
+	for _, name := range []string{"orders", "quiet"} {
+		if _, err := s.CreateTopic(ctx, name, set, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Append(ctx, "orders", []broker.NewMessage{{Payload: []byte("aa")}, {Payload: []byte("bb")}, {Payload: []byte("cc")}}, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetOrCreateGroup(ctx, "orders", "billing", broker.StartEarliest, at); err != nil {
+		t.Fatal(err)
+	}
+	far := time.Now().Add(time.Hour)
+	if err := s.ApplyGroupChange(ctx, broker.GroupChange{Topic: "orders", Group: "billing", NextOffset: 3,
+		Set: map[int64]broker.PendingEntry{2: {DeliveryCount: 1, Deadline: at}, 1: {DeliveryCount: 1, Deadline: far}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyGroupChange(ctx, broker.GroupChange{Topic: "orders", Group: "billing", Remove: []int64{1},
+		Set: map[int64]broker.PendingEntry{1: {DeliveryCount: 1, Deadline: far}}}); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestUtilsStatsText(t *testing.T) {
+	dir := seedStore(t)
+	code, out, errOut := run(t, context.Background(), nil, "utils", "stats", "-R", dir)
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	for _, want := range []string{
+		filepath.Join(dir, "goi.db") + ": storage format 1,",
+		"orders: 3 message(s), 6 bytes, offsets 1-3 (next 4), 1 group(s); max_age 1h0m0s, max_messages 10, ack_wait 30s, max_deliver 5",
+		"└─ billing: next 3, ack floor 1, pending 1 (1 expired), lag 1",
+		"quiet: 0 message(s), 0 bytes",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// Note on the seed: the second change removes 1 and then sets it again in
+// the same change set; stores apply Set before Remove, so 1 is gone and
+// only 2 (expired) stays pending.
+
+func TestUtilsStatsJSON(t *testing.T) {
+	dir := seedStore(t)
+	code, out, errOut := run(t, context.Background(), map[string]string{"ROOT_DIR": dir}, "utils", "stats", "--format", "json")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	var rep utilsStatsJSON
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if rep.Path != filepath.Join(dir, "goi.db") || rep.FormatVersion != sqlite.FormatVersion || rep.FileBytes <= 0 || len(rep.Topics) != 2 {
+		t.Fatalf("report = %+v", rep)
+	}
+	o := rep.Topics[0]
+	if o.Name != "orders" || o.FirstOffset != 1 || o.NextOffset != 4 || o.Count != 3 || o.Bytes != 6 ||
+		o.Settings.AckWait != "30s" || o.Settings.MaxDeliver != 5 || len(o.Groups) != 1 {
+		t.Fatalf("orders = %+v", o)
+	}
+	g := o.Groups[0]
+	if g.Name != "billing" || g.NextOffset != 3 || g.AckFloor != 1 || g.Pending != 1 || g.Expired != 1 || g.Lag != 1 || g.CreatedAt == "" {
+		t.Fatalf("billing = %+v", g)
+	}
+	if q := rep.Topics[1]; q.Name != "quiet" || q.Count != 0 || q.Groups == nil {
+		t.Fatalf("quiet = %+v (groups must be [] in JSON)", q)
+	}
+}
+
+func TestUtilsStatsNoTopics(t *testing.T) {
+	dir := t.TempDir()
+	s, err := sqlite.Open(context.Background(), dir, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ := run(t, context.Background(), nil, "utils", "stats", "-R", dir)
+	if code != 0 || !strings.Contains(out, "No topics") {
+		t.Fatalf("exit %d, output %q", code, out)
+	}
+}
+
+func TestUtilsVerifyOK(t *testing.T) {
+	dir := seedStore(t)
+	code, out, errOut := run(t, context.Background(), nil, "utils", "verify", "-R", dir)
+	if code != 0 || errOut != "" {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	if !strings.HasPrefix(out, "verify: ok: ") || !strings.Contains(out, "2 topic(s), 1 group(s), 3 message(s), 1 pending") {
+		t.Fatalf("output %q", out)
+	}
+	code, out, _ = run(t, context.Background(), nil, "utils", "verify", "-R", dir, "-f", "json")
+	var rep sqlite.VerifyReport
+	if code != 0 || json.Unmarshal([]byte(out), &rep) != nil || !rep.OK || rep.Problems == nil || len(rep.Problems) != 0 {
+		t.Fatalf("json: exit %d, %q", code, out)
+	}
+}
+
+// verify exits 1 and lists each broken invariant.
+func TestUtilsVerifyProblemsExit1(t *testing.T) {
+	dir := seedStore(t)
+	db, err := sql.Open("sqlite", filepath.Join(dir, "goi.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE groups SET next_offset = 99`); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, context.Background(), nil, "utils", "verify", "-R", dir)
+	if code != 1 || !strings.Contains(out, "next offset 99 > topic next offset 4") || !strings.Contains(out, "verify: 1 problem(s): ") ||
+		!strings.Contains(errOut, "Error: verify found problems: 1") {
+		t.Fatalf("exit %d, out %q, stderr %q", code, out, errOut)
+	}
+	for i := range 105 { // more than the report lists
+		if _, err := db.Exec(`INSERT INTO pending (group_id, "offset", delivery_count, deadline) VALUES (?, 1, 1, 0)`, 1000+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run(t, context.Background(), nil, "utils", "verify", "-R", dir)
+	if code != 1 || !strings.Contains(errOut, "Error: verify found problems: 106") {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	for _, want := range []string{"foreign key: a pending row references a missing groups row", "... 6 more problem(s) not shown", "verify: 106 problem(s): "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// R-29 through verify: a file that isn't a goi database is a reported
+// problem (exit 1), in text and JSON.
+func TestUtilsVerifyIncompatibleFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "goi.db"), []byte(strings.Repeat("junk ", 100)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, context.Background(), nil, "utils", "verify", "-R", dir)
+	if code != 1 || !strings.Contains(out, "not a goi database") || !strings.Contains(errOut, "verify found problems: 1") {
+		t.Fatalf("exit %d, out %q, stderr %q", code, out, errOut)
+	}
+	_, out, _ = run(t, context.Background(), nil, "utils", "verify", "-R", dir, "--format", "json")
+	var rep sqlite.VerifyReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil || rep.OK || len(rep.Problems) != 1 {
+		t.Fatalf("json report = %+v, %v", rep, err)
+	}
+}
+
+// R-30, AC-19: while a server (here, an open store) holds the directory,
+// both commands fail with the lock message and the client hint.
+func TestUtilsLockHeld(t *testing.T) {
+	dir := seedStore(t)
+	s, err := sqlite.Open(context.Background(), dir, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, sub := range []string{"stats", "verify"} {
+		code, _, errOut := run(t, context.Background(), nil, "utils", sub, "-R", dir)
+		if code != 1 || !strings.Contains(errOut, "data directory is in use by another goi process") ||
+			!strings.Contains(errOut, "goi client topics stats") {
+			t.Errorf("utils %s: exit %d, stderr %q", sub, code, errOut)
+		}
+	}
+}
+
+// The offline commands never create a database.
+func TestUtilsNoDatabase(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "missing")
+	for _, sub := range []string{"stats", "verify"} {
+		code, _, errOut := run(t, context.Background(), nil, "utils", sub, "-R", dir)
+		if code != 1 || !strings.Contains(errOut, "no goi database") {
+			t.Errorf("utils %s: exit %d, stderr %q", sub, code, errOut)
+		}
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("directory created: %v", err)
+	}
+}
+
+func TestUtilsBadFormatAndHelp(t *testing.T) {
+	for _, sub := range []string{"stats", "verify"} {
+		code, _, errOut := run(t, context.Background(), nil, "utils", sub, "--format", "xml")
+		if code != 1 || !strings.Contains(errOut, `invalid --format "xml"`) {
+			t.Errorf("utils %s: exit %d, stderr %q", sub, code, errOut)
+		}
+	}
+	code, out, _ := run(t, context.Background(), nil, "utils")
+	if code != 0 || !strings.Contains(out, "stats") || !strings.Contains(out, "verify") || !strings.Contains(out, "--root") {
+		t.Errorf("utils help: exit %d, %q", code, out)
+	}
+}

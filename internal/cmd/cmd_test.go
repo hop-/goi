@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -173,8 +175,8 @@ func TestUnknownCommandExits1(t *testing.T) {
 	}
 }
 
-// serverEnv runs the server on free ports with the in-memory store (the
-// SQLite store, the default, arrives with plan set 5).
+// serverEnv runs the server on free ports with the in-memory store; tests
+// of the SQLite default delete STORAGE.
 func serverEnv(t *testing.T) map[string]string {
 	return map[string]string{
 		"HOME": t.TempDir(), "TCP_PORT": "0", "QUIC_PORT": "0", "MCP_HTTP": "false", "LOG_LEVEL": "debug",
@@ -246,14 +248,51 @@ func TestServerBindFailureExits1(t *testing.T) {
 	}
 }
 
-// TestServerSQLiteNotYetExits1: until the SQLite store exists, the default
-// STORAGE=sqlite fails clearly instead of silently using memory.
-func TestServerSQLiteNotYetExits1(t *testing.T) {
+// TestServerDefaultSQLite: plain goi uses STORAGE=sqlite in ROOT_DIR
+// (default ~/.goi), holds the data-directory lock while it runs, so a
+// second server on the directory exits 1 (R-30), and exits 0 on cancel.
+func TestServerDefaultSQLite(t *testing.T) {
 	env := serverEnv(t)
 	delete(env, "STORAGE")
-	code, _, errOut := run(t, context.Background(), env)
-	if code != 1 || !strings.Contains(errOut, `Error: STORAGE "sqlite"`) || !strings.Contains(errOut, "STORAGE=memory") {
-		t.Errorf("exit %d, stderr:\n%s", code, errOut)
+	root := filepath.Join(env["HOME"], ".goi")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		code   int
+		errOut string
+	}
+	res := make(chan result, 1)
+	go func() {
+		code, _, errOut := run(t, ctx, env)
+		res <- result{code, errOut}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(root, "goi.db")); err == nil {
+			break
+		}
+		select {
+		case r := <-res:
+			t.Fatalf("server exited early: %d\n%s", r.code, r.errOut)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("goi.db not created within 10 s")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	code, _, errOut := run(t, context.Background(), env, "app")
+	if code != 1 || !strings.Contains(errOut, "data directory is in use by another goi process") {
+		t.Errorf("second server: exit %d, stderr:\n%s", code, errOut)
+	}
+	cancel()
+	select {
+	case r := <-res:
+		if r.code != 0 || !strings.Contains(r.errOut, "engine=sqlite") {
+			t.Errorf("first server: exit %d, stderr:\n%s", r.code, r.errOut)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("server did not stop within 15 s")
 	}
 }
 

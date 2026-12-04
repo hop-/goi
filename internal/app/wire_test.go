@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	goiv1 "github.com/hop-/goi/api/goi/v1"
 	"github.com/hop-/goi/internal/config"
 	"github.com/hop-/goi/internal/server"
+	"github.com/hop-/goi/internal/store/sqlite"
 	"github.com/hop-/goi/internal/wire"
 )
 
@@ -96,18 +99,70 @@ func TestWireProtocolEndToEnd(t *testing.T) {
 	}
 }
 
-// Until the SQLite store exists, STORAGE=sqlite (the default) fails
-// clearly when the app builds its broker.
-func TestSQLiteNotYetAvailable(t *testing.T) {
+// STORAGE=sqlite (the default) opens goi.db in ROOT_DIR and holds the
+// data-directory lock until Run has stopped (R-29, R-30, AC-17).
+func TestSQLiteStoreFromRootDir(t *testing.T) {
 	c := testConfig(t)
 	c.Storage = config.StorageSQLite
-	_, err := New(c, nil, slog.New(slog.DiscardHandler))
-	if err == nil || !strings.Contains(err.Error(), `STORAGE "sqlite"`) || !strings.Contains(err.Error(), "STORAGE=memory") {
-		t.Fatalf("New = %v", err)
+	c.RootDir = filepath.Join(t.TempDir(), "data")
+	a, err := New(c, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("New: %v", err)
 	}
-	// A caller-provided handler needs no store.
+	if _, err := os.Stat(filepath.Join(c.RootDir, sqlite.FileName)); err != nil {
+		t.Fatalf("goi.db not created: %v", err)
+	}
+	// R-30: a second server on the same directory fails.
+	_, err = New(c, nil, slog.New(slog.DiscardHandler))
+	if !errors.Is(err, sqlite.ErrDataDirInUse) || !strings.Contains(err.Error(), "ROOT_DIR="+c.RootDir) {
+		t.Fatalf("second New = %v, want ErrDataDirInUse naming ROOT_DIR", err)
+	}
+	// Run closes the store (and the lock) when it stops.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	b, err := New(c, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("New after the first app stopped: %v", err)
+	}
+	if err := b.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// A caller-provided handler needs no store and takes no lock.
 	if _, err := New(c, panicOnP{}, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("New with a handler = %v", err)
+	}
+}
+
+// R-29: a goi.db the store can't use stops New with ErrIncompatibleStore.
+func TestSQLiteIncompatibleStore(t *testing.T) {
+	c := testConfig(t)
+	c.Storage = config.StorageSQLite
+	c.RootDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(c.RootDir, sqlite.FileName), []byte(strings.Repeat("not sqlite ", 50)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := New(c, nil, slog.New(slog.DiscardHandler))
+	if !errors.Is(err, sqlite.ErrIncompatibleStore) || !strings.Contains(err.Error(), "not a goi database") {
+		t.Fatalf("New = %v, want ErrIncompatibleStore", err)
+	}
+}
+
+// STORAGE=memory logs that data is lost on restart and creates no files.
+func TestMemoryStoreWarns(t *testing.T) {
+	c := testConfig(t)
+	c.RootDir = filepath.Join(t.TempDir(), "unused")
+	var logs syncBuffer
+	if _, err := New(c, nil, slog.New(slog.NewTextHandler(&logs, nil))); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "STORAGE=memory") || !strings.Contains(logs.String(), "lost") {
+		t.Errorf("logs = %q", logs.String())
+	}
+	if _, err := os.Stat(c.RootDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ROOT_DIR created with STORAGE=memory: %v", err)
 	}
 }
 

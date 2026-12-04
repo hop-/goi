@@ -44,7 +44,7 @@ func testConfig(t *testing.T) config.Config {
 	c := config.Default(t.TempDir())
 	c.TCPPort, c.QUICPort = 0, 0
 	c.MCPHTTP = false
-	c.Storage = config.StorageMemory // SQLite arrives with plan set 5
+	c.Storage = config.StorageMemory // tests of the SQLite default set it explicitly
 	return c
 }
 
