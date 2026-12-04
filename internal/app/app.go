@@ -217,9 +217,10 @@ func (a *App) Run(ctx context.Context) error {
 	a.log.Info("shutting down")
 	begin := time.Now()
 	if a.drainer != nil {
-		dctx, cancel := context.WithTimeout(context.Background(), min(a.drainTimeout, a.stopTimeout))
+		drain := min(a.drainTimeout, a.stopTimeout)
+		dctx, cancel := context.WithTimeout(context.Background(), drain)
 		if err := a.drainer.Shutdown(dctx); err != nil {
-			a.log.Warn("requests still in flight after the drain timeout; closing their connections", "drain_timeout", a.drainTimeout)
+			a.log.Warn("requests still in flight after the drain timeout; closing their connections", "drain_timeout", drain)
 		}
 		cancel()
 	}

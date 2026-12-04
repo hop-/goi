@@ -58,13 +58,14 @@ func (h *SessionHandler) Handle(ctx context.Context, conn Conn) {
 	log := h.logger().With("remote", conn.RemoteAddr().String())
 	maxFrame := wire.MaxFrameBytes(h.maxMessageBytes())
 
-	// The handshake has no requests to drain: shutdown just closes.
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	// The handshake is bounded by wire.HandshakeTimeout; if ctx ends
+	// meanwhile, the listener closes the connection, which ends it too.
 	hello, err := wire.ServerHandshake(conn, maxFrame, h.welcome)
-	if !stop() || err != nil {
-		if err != nil {
-			log.Debug("handshake failed; closing the connection", "error", err)
-		}
+	if err != nil {
+		log.Debug("handshake failed; closing the connection", "error", err)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	log = log.With("client", hello.GetClientName())
@@ -87,14 +88,15 @@ func (h *SessionHandler) Handle(ctx context.Context, conn Conn) {
 		return
 	}
 	defer h.unregister(s)
-	principal := broker.Principal{AuthToken: hello.GetAuthToken(), Name: hello.GetClientName() + "@" + conn.RemoteAddr().String()}
-	s.run(broker.WithPrincipal(ctx, principal))
 	// Close here, not only in the listener, so Shutdown can wait for the
 	// close: a QUIC close lingers until the last frames (GoAway) are
 	// delivered, and the listener's hard close after Shutdown would cut
-	// that short. The listener's second Close is harmless.
-	_ = conn.Close()
-	close(s.closed)
+	// that short. The listener's second Close is harmless. Deferred, so a
+	// recovered panic still releases a waiting Shutdown.
+	defer close(s.closed)
+	defer func() { _ = conn.Close() }()
+	principal := broker.Principal{AuthToken: hello.GetAuthToken(), Name: hello.GetClientName() + "@" + conn.RemoteAddr().String()}
+	s.run(broker.WithPrincipal(ctx, principal))
 }
 
 // Shutdown starts R-26's graceful stop: every session gets
@@ -222,7 +224,8 @@ type session struct {
 type endReason int
 
 const (
-	endClosed   endReason = iota // EOF, a read error, or the client's GoAway
+	endClosed   endReason = iota // a read error, or the client's GoAway
+	endEOF                       // the client closed its sending side
 	endDrain                     // the server is shutting down
 	endIdle                      // no frame for IdleTimeout (R-25)
 	endTooLarge                  // a frame over MAX_FRAME_BYTES (R-23)
@@ -254,6 +257,16 @@ func (s *session) run(ctx context.Context) {
 		defer close(writerDone)
 		s.writeLoop(cancelReqs)
 	}()
+	// Teardown, deferred so a recovered reader panic still stops the
+	// writer: after a drain or EOF requests in flight finish (Shutdown
+	// bounds the wait; the listener's ctx cancels them after that), then
+	// the writer sends what is queued and exits. Every write is bounded
+	// by a deadline, so this can't hang on a peer that doesn't read.
+	defer func() {
+		s.reqs.Wait()
+		close(s.writerStop)
+		<-writerDone
+	}()
 
 	reason, err := s.readLoop(reqCtx, pollCtx)
 	switch reason {
@@ -272,18 +285,16 @@ func (s *session) run(ctx context.Context) {
 		s.log.Debug("bad frame; closing the connection", "error", err)
 		s.send(wire.ErrorFrame(0, &wire.Error{Code: goiv1.ErrorCode_ERROR_CODE_INVALID_ARGUMENT, Message: err.Error()}))
 		cancelReqs()
+	case endEOF:
+		// The client closed its sending side; it may still be reading,
+		// so requests in flight finish, but long polls end now.
+		cancelPolls()
 	default:
 		if err != nil {
 			s.log.Debug("connection ended", "error", err)
 		}
 		cancelReqs()
 	}
-	// After a drain, requests in flight finish (Shutdown bounds the wait;
-	// the listener's ctx cancels them after that).
-	s.reqs.Wait()
-	// Every sender is done: the writer sends what is queued and exits.
-	close(s.writerStop)
-	<-writerDone
 }
 
 // drain starts a graceful stop of the session: the read loop ends and
@@ -320,7 +331,7 @@ func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
 			case errors.Is(err, wire.ErrEmptyFrame), errors.Is(err, wire.ErrMalformedFrame):
 				return endBadFrame, err
 			case errors.Is(err, io.EOF):
-				return endClosed, nil
+				return endEOF, nil
 			default:
 				return endClosed, err
 			}
@@ -377,6 +388,10 @@ func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame) {
 // every sender is done, so send never blocks forever.
 func (s *session) send(f *goiv1.Frame) { s.out <- f }
 
+// maxKeptWriteBuffer is the largest write buffer a session keeps between
+// frames.
+const maxKeptWriteBuffer = 64 << 10
+
 // writeLoop writes queued frames until writerStop is closed and
 // the queue is empty. After a write error it keeps receiving, discarding,
 // so senders never block, and calls abort so the session ends.
@@ -396,7 +411,15 @@ func (s *session) writeLoop(abort func()) {
 			buf, err = wire.AppendFrame(buf[:0], wire.ErrorFrame(f.GetRequestId(), fmt.Errorf("%w: %w", broker.ErrLimitExceeded, err)), s.maxFrame)
 		}
 		if err == nil {
+			// A peer that stops reading must not pin the session (R-25):
+			// a write that can't finish within the idle timeout fails.
+			err = s.conn.SetWriteDeadline(time.Now().Add(s.idle))
+		}
+		if err == nil {
 			_, err = s.conn.Write(buf)
+		}
+		if cap(buf) > maxKeptWriteBuffer {
+			buf = nil // don't hold a large response's buffer while idle
 		}
 		if err != nil {
 			failed = true

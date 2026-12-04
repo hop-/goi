@@ -32,6 +32,7 @@ type Conn interface {
 	io.ReadWriteCloser
 	RemoteAddr() net.Addr
 	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
 }
 
 // ConnHandler serves one connection until it ends or ctx is done. The
