@@ -6,6 +6,7 @@
 # - coverage: every package at or above 80% statement coverage
 #   (scripts/coverage-gate.sh; excludes api/goi/v1, examples/* and main).
 # - proto: buf lint, and buf generate reproduces the committed api/goi/v1.
+# - fuzz: each wire fuzz target for 30 s (AC-14); nightly.yml runs longer.
 #
 # The same commands are the Makefile's lint, test and cover targets; change
 # both together. Longer fuzzing runs in nightly.yml.
@@ -123,6 +124,40 @@ jobs:
 
       - name: Build without cgo
         run: CGO_ENABLED=0 go build -o /tmp/goi . && /tmp/goi version --json
+
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: FuzzFrameDecode
+            package: ./internal/wire
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: Fuzz for 30 s
+        run: go test -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime 30s ${{ matrix.package }}
+
+      - name: Upload new fuzz corpus entries
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: warn
+          retention-days: 14
 
   coverage:
     runs-on: ubuntu-latest
