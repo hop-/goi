@@ -135,6 +135,8 @@ jobs:
         include:
           - target: FuzzFrameDecode
             package: ./internal/wire
+          - target: FuzzSession
+            package: ./internal/server
     steps:
       - name: Check out
         uses: actions/checkout@v7

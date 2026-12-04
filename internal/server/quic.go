@@ -177,6 +177,11 @@ func (l *QUICListener) serveQUICConn(ctx context.Context, qc *quic.Conn) {
 	serveConn(ctx, l.log, TransportQUIC, l.handler, &quicConn{Stream: st, conn: qc})
 }
 
+// closeLinger bounds how long closing a QUIC connection waits for the
+// peer to close first, so the last frames written (an Error, a GoAway)
+// are delivered before CONNECTION_CLOSE discards unsent stream data.
+const closeLinger = time.Second
+
 // quicConn is a QUIC stream as a Conn; closing it closes the whole QUIC
 // connection.
 type quicConn struct {
@@ -186,9 +191,18 @@ type quicConn struct {
 
 func (c *quicConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
+// Close ends the stream (FIN after the data already written), then waits
+// up to closeLinger for the peer to close the connection, which a client
+// does after reading GoAway or EOF, before closing it from this side.
 func (c *quicConn) Close() error {
 	c.Stream.CancelRead(0)
 	err := c.Stream.Close()
+	t := time.NewTimer(closeLinger)
+	defer t.Stop()
+	select {
+	case <-c.conn.Context().Done():
+	case <-t.C:
+	}
 	return errors.Join(err, c.conn.CloseWithError(0, ""))
 }
 

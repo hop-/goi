@@ -14,8 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/config"
 	"github.com/hop-/goi/internal/server"
+	"github.com/hop-/goi/internal/store/memory"
 )
 
 // StopTimeout bounds the shutdown after the run context ends.
@@ -34,29 +36,51 @@ type Listener interface {
 	Close() error
 }
 
-// App is a configured goi server.
-type App struct {
-	log         *slog.Logger
-	listeners   []Listener
-	stopTimeout time.Duration
-	ready       chan struct{}
+// Drainer is a connection handler with a graceful stop (R-26):
+// server.SessionHandler. Run calls Shutdown before it stops the listeners.
+type Drainer interface {
+	Shutdown(ctx context.Context) error
 }
 
+// App is a configured goi server.
+type App struct {
+	log          *slog.Logger
+	listeners    []Listener
+	stopTimeout  time.Duration
+	drainTimeout time.Duration
+	drainer      Drainer
+	broker       *broker.Broker
+	closeStore   func() error
+	ready        chan struct{}
+}
+
+// Option changes how New builds the app.
+type Option func(*options)
+
+type options struct {
+	version string
+}
+
+// WithVersion sets the server version reported in the handshake's
+// Welcome.
+func WithVersion(v string) Option { return func(o *options) { o.version = v } }
+
 // New validates cfg and builds the server's listeners. h handles every
-// connection (nil: a server.DrainHandler with cfg.IdleTimeout, until the
-// wire protocol exists). log nil means slog.Default().
-func New(cfg config.Config, h server.ConnHandler, log *slog.Logger) (*App, error) {
+// connection; nil builds the broker over the configured store and serves
+// the wire protocol with a server.SessionHandler. log nil means
+// slog.Default().
+func New(cfg config.Config, h server.ConnHandler, log *slog.Logger, opts ...Option) (*App, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	if log == nil {
 		log = slog.Default()
 	}
-	if h == nil {
-		h = server.DrainHandler{IdleTimeout: cfg.IdleTimeout}
+	var o options
+	for _, opt := range opts {
+		opt(&o)
 	}
-	a := &App{log: log, stopTimeout: StopTimeout, ready: make(chan struct{})}
-
+	a := &App{log: log, stopTimeout: StopTimeout, drainTimeout: server.DrainTimeout, ready: make(chan struct{})}
 	var fileCert *tls.Config
 	if cfg.TLSCert != "" {
 		cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
@@ -66,12 +90,23 @@ func New(cfg config.Config, h server.ConnHandler, log *slog.Logger) (*App, error
 		fileCert = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	}
 
+	if h == nil {
+		sh, err := a.buildBroker(cfg, o.version)
+		if err != nil {
+			return nil, err
+		}
+		h = sh
+	}
+	if d, ok := h.(Drainer); ok {
+		a.drainer = d
+	}
+
 	if cfg.QUIC {
 		tc := fileCert
 		if tc == nil {
 			cert, err := server.SelfSignedCert([]string{cfg.Host}, selfSignedValidity)
 			if err != nil {
-				return nil, fmt.Errorf("generating the self-signed QUIC certificate: %w", err)
+				return nil, errors.Join(fmt.Errorf("generating the self-signed QUIC certificate: %w", err), a.closeBackend())
 			}
 			tc = &tls.Config{Certificates: []tls.Certificate{cert}}
 			log.Warn("no TLS_CERT/TLS_KEY: QUIC uses an in-memory self-signed certificate (development only); clients need --ca-file or --insecure",
@@ -91,6 +126,40 @@ func New(cfg config.Config, h server.ConnHandler, log *slog.Logger) (*App, error
 	return a, nil
 }
 
+// buildBroker opens the store, builds the broker from cfg, and returns
+// the session handler that serves it.
+func (a *App) buildBroker(cfg config.Config, version string) (*server.SessionHandler, error) {
+	if cfg.Storage != config.StorageMemory {
+		return nil, fmt.Errorf("STORAGE %q: the SQLite store is not in this build yet; hint: run with STORAGE=memory (data is kept in memory only)", cfg.Storage)
+	}
+	a.log.Warn("STORAGE=memory: messages and group state are lost when the server stops")
+	store := memory.New()
+	b, err := broker.New(store, nil, nil, broker.Options{
+		Defaults: broker.TopicSettings{
+			MaxAge:     cfg.DefaultMaxAge,
+			AckWait:    cfg.DefaultAckWait,
+			MaxDeliver: cfg.DefaultMaxDeliver,
+		},
+		AutoCreateTopics:  cfg.AutoCreateTopics,
+		RetentionInterval: cfg.RetentionInterval,
+		MaxMessageBytes:   int64(cfg.MaxMessageBytes),
+		MaxFetchBytes:     int64(cfg.MaxFetchBytes),
+		Logger:            a.log,
+	})
+	if err != nil {
+		return nil, errors.Join(err, store.Close())
+	}
+	a.broker, a.closeStore = b, store.Close
+	return &server.SessionHandler{
+		Broker:          b,
+		MaxMessageBytes: int64(cfg.MaxMessageBytes),
+		IdleTimeout:     cfg.IdleTimeout,
+		MaxInflight:     cfg.MaxInflightRequests,
+		ServerVersion:   version,
+		Log:             a.log,
+	}, nil
+}
+
 // Listeners returns the app's listeners. Their addresses are set once
 // Ready is closed.
 func (a *App) Listeners() []Listener { return a.listeners }
@@ -102,9 +171,11 @@ func (a *App) Ready() <-chan struct{} { return a.ready }
 // Run binds every listener and serves until ctx ends or a listener fails.
 // Call it once.
 // If any listener fails to bind, the ones already bound are closed and Run
-// returns the error (R-36). After ctx ends, every listener and connection
-// is closed and Run returns nil, or an error if the shutdown took longer
-// than StopTimeout.
+// returns the error (R-36). After ctx ends, the shutdown has two phases
+// (R-26): the handler's sessions get GoAway and up to the drain timeout to
+// finish requests in flight, then every listener and connection is closed.
+// Run returns nil, or an error if the shutdown took longer than
+// StopTimeout.
 func (a *App) Run(ctx context.Context) error {
 	for i, l := range a.listeners {
 		if err := l.Listen(ctx); err != nil {
@@ -113,38 +184,59 @@ func (a *App) Run(ctx context.Context) error {
 					a.log.Warn("closing listener after a bind failure", "transport", bound.Transport(), "error", cerr)
 				}
 			}
-			return fmt.Errorf("starting the server: %w", err)
+			return errors.Join(fmt.Errorf("starting the server: %w", err), a.closeBackend())
 		}
 		a.log.Info("listening", "transport", l.Transport(), "addr", l.Addr().String())
 	}
 
 	close(a.ready)
 
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// stopCtx ends when shutdown starts; serveCtx when the listeners stop.
+	stopCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	serveCtx, cancelServe := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelServe()
 	errc := make(chan error, len(a.listeners))
 	var wg sync.WaitGroup
 	for _, l := range a.listeners {
 		wg.Go(func() {
-			if err := l.Serve(runCtx); err != nil {
+			if err := l.Serve(serveCtx); err != nil {
 				errc <- err
-				cancel() // one listener failing stops the server
+				stop() // one listener failing stops the server
 			}
 		})
 	}
+	if a.broker != nil {
+		wg.Go(func() {
+			// Run returns nil when its ctx ends; it has no other exit.
+			_ = a.broker.Run(serveCtx)
+		})
+	}
 
-	<-runCtx.Done()
+	<-stopCtx.Done()
 	a.log.Info("shutting down")
+	begin := time.Now()
+	if a.drainer != nil {
+		dctx, cancel := context.WithTimeout(context.Background(), min(a.drainTimeout, a.stopTimeout))
+		if err := a.drainer.Shutdown(dctx); err != nil {
+			a.log.Warn("requests still in flight after the drain timeout; closing their connections", "drain_timeout", a.drainTimeout)
+		}
+		cancel()
+	}
+	cancelServe()
 	done := make(chan struct{})
 	go func() { // exits when the listeners do, even after a timeout
 		wg.Wait()
 		close(done)
 	}()
-	timer := time.NewTimer(a.stopTimeout)
+	timer := time.NewTimer(max(a.stopTimeout-time.Since(begin), 0))
 	defer timer.Stop()
 	var errs []error
 	select {
 	case <-done:
+		if err := a.closeBackend(); err != nil {
+			errs = append(errs, err)
+		}
 	case <-timer.C:
 		errs = append(errs, fmt.Errorf("shutdown did not finish within %s", a.stopTimeout))
 	}
@@ -163,5 +255,16 @@ collect:
 		return err
 	}
 	a.log.Info("stopped")
+	return nil
+}
+
+// closeBackend closes the store the app opened, if any.
+func (a *App) closeBackend() error {
+	if a.closeStore == nil {
+		return nil
+	}
+	if err := a.closeStore(); err != nil {
+		return fmt.Errorf("closing the store: %w", err)
+	}
 	return nil
 }

@@ -39,7 +39,7 @@ func runServer(cmd *cobra.Command, cfg *config.Config) error {
 	cmd.SilenceUsage = true
 	log := app.NewLogger(cmd.ErrOrStderr(), cfg.LogLevel, cfg.LogFormat)
 	slog.SetDefault(log)
-	a, err := app.New(*cfg, nil, log)
+	a, err := app.New(*cfg, nil, log, app.WithVersion(getVersion()))
 	if err != nil {
 		return err
 	}
