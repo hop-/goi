@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/hop-/goi/internal/docs"
+	"github.com/hop-/goi/internal/mcpserver"
 	"github.com/spf13/cobra"
 )
 
@@ -24,12 +25,14 @@ with a topic it prints that topic as markdown.
 
 Topics: ` + strings.Join(docs.Names, ", ") + `.
 
-The config topic's tables are generated from this binary's settings, so
-they always match its flags and environment variables. docs never opens
+The config, tools and errors topics are generated from this binary's
+settings, MCP tool definitions and error codes, so they always match it.
+The same topics are the MCP resources goi://docs/<topic>. docs never opens
 storage, so it works while a server is running.`,
 		Example: `  goi docs                        # list the topics
   goi docs config                 # print one topic (markdown)
   goi docs config --format json   # one topic as JSON
+  goi docs tools                  # the MCP tools with their schemas
   goi docs --all                  # every topic, in order`,
 		Args:      cobra.MaximumNArgs(1),
 		ValidArgs: docs.Names,
@@ -65,7 +68,7 @@ type indexEntry struct {
 func printDocs(w io.Writer, topic string, all bool, format string) error {
 	var out []byte
 	if topic != "" {
-		t, err := docs.Get(topic)
+		t, err := mcpserver.DocsTopic(topic)
 		if err != nil {
 			return err
 		}
@@ -81,7 +84,7 @@ func printDocs(w io.Writer, topic string, all bool, format string) error {
 		return err
 	}
 
-	topics, err := docs.All()
+	topics, err := mcpserver.DocsTopics()
 	if err != nil {
 		return err
 	}

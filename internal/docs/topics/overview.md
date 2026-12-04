@@ -27,7 +27,7 @@ it over MCP.
 ## Running
 
 ```sh
-goi                      # QUIC and TCP on 127.0.0.1:4554, data in ~/.goi
+goi                      # QUIC and TCP on 127.0.0.1:4554, MCP on :4555, data in ~/.goi
 goi --storage memory     # no data directory; everything is lost on exit
 goi version --json       # version and protocol/format versions
 ```
@@ -38,4 +38,7 @@ server cleanly.
 
 ## More topics
 
-Run `goi docs` for the list of topics and `goi docs <topic>` to read one.
+Run `goi docs` for the list of topics and `goi docs <topic>` to read one:
+`quickstart` to get going, `concepts` for the delivery rules, `protocol`
+for the wire protocol, `mcp` and `tools` for AI agents, `config` for the
+settings, `errors` for the error codes.

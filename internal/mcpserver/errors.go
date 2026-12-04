@@ -37,7 +37,7 @@ var ErrorCodeDescriptions = map[string]string{
 	broker.CodeLimitExceeded:     "A message or batch is too large (MAX_MESSAGE_BYTES per message, 1,000 messages and 4 x MAX_MESSAGE_BYTES per batch). Split or shrink it.",
 	broker.CodePermissionDenied:  "The server refused the call. No server denies anything yet; reserved for tokens.",
 	wire.CodeUnsupportedProtocol: "The goi mcp bridge and the server speak no common wire protocol version. Use matching goi versions.",
-	broker.CodeUnavailable:       "The server is shutting down, or the goi mcp bridge lost its connection. Retry later; nothing was changed by a call that failed this way.",
+	broker.CodeUnavailable:       "The server is shutting down, or the goi mcp bridge lost its connection. Retry later; a call that failed this way may or may not have taken effect (an ack or publish may need repeating).",
 	broker.CodeCancelled:         "The call was cancelled or timed out before it finished.",
 	broker.CodeInternal:          "An unexpected server error. Report it; retrying may help.",
 }

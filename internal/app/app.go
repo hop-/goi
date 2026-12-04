@@ -127,12 +127,15 @@ func New(cfg config.Config, h server.ConnHandler, log *slog.Logger, opts ...Opti
 		if a.broker == nil {
 			return nil, errors.New("MCP_HTTP needs the server's own broker: turn it off when passing a connection handler")
 		}
-		srv := mcpserver.New(mcpserver.BrokerBackend{Broker: a.broker}, mcpserver.Options{
+		srv, err := mcpserver.New(mcpserver.BrokerBackend{Broker: a.broker}, mcpserver.Options{
 			Version:        o.version,
 			Admin:          cfg.MCPAdmin,
 			MaxResultBytes: int64(cfg.MCPMaxResultBytes),
 			Logger:         log,
 		})
+		if err != nil {
+			return nil, errors.Join(err, a.closeBackend())
+		}
 		addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.MCPPort))
 		l := mcpserver.NewHTTPListener(addr, fileCert, srv, mcpserver.HTTPOptions{
 			MaxRequestBodyBytes: mcpserver.RequestBodyBytes(int64(cfg.MaxMessageBytes)),

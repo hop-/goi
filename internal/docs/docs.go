@@ -1,6 +1,5 @@
 // Package docs holds goi's built-in, agent-facing documentation: the topics
-// printed by "goi docs" (and, from the MCP stage on, served as
-// goi://docs/<topic> resources). Topics are markdown files with front
+// printed by "goi docs" and served as goi://docs/<topic> MCP resources. Topics are markdown files with front
 // matter, embedded in the binary. The config topic's reference tables are
 // generated from the internal/config settings table, so they always match
 // the flags and environment variables of this binary.
@@ -21,10 +20,20 @@ import (
 var topicFS embed.FS
 
 // Names lists every topic in display order.
-var Names = []string{"overview", "config"}
+var Names = []string{"overview", "quickstart", "concepts", "protocol", "mcp", "tools", "config", "errors"}
 
-// ConfigTopic is the topic whose tables are generated from the settings.
-const ConfigTopic = "config"
+// Topics with generated content. ConfigTopic's tables are generated here
+// from the settings; ToolsTopic and ErrorsTopic carry a marker
+// (ToolsMarker, ErrorsMarker) that the MCP server replaces with its tool
+// and error code references (mcpserver.DocsTopics), so Get returns them
+// with the marker still in place.
+const (
+	ConfigTopic  = "config"
+	ToolsTopic   = "tools"
+	ErrorsTopic  = "errors"
+	ToolsMarker  = "<!-- generated:tools -->"
+	ErrorsMarker = "<!-- generated:errors -->"
+)
 
 // Topic is one documentation topic.
 type Topic struct {

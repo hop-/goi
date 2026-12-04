@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -42,8 +43,9 @@ type Server struct {
 	drainOnce sync.Once
 }
 
-// New returns the MCP server of backend.
-func New(backend Backend, opts Options) *Server {
+// New returns the MCP server of backend, with the server instructions and
+// the goi://docs resources.
+func New(backend Backend, opts Options) (*Server, error) {
 	s := &Server{
 		backend:        backend,
 		admin:          opts.Admin,
@@ -62,9 +64,12 @@ func New(backend Backend, opts Options) *Server {
 		Name:    "goi",
 		Title:   "goi message queue",
 		Version: opts.Version,
-	}, nil)
+	}, &mcp.ServerOptions{Instructions: Instructions()})
 	s.registerTools(s.server)
-	return s
+	if err := registerDocsResources(s.server); err != nil {
+		return nil, fmt.Errorf("creating the MCP server: %w", err)
+	}
+	return s, nil
 }
 
 // MCP returns the SDK server, to run on a transport.

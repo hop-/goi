@@ -73,11 +73,14 @@ func runMCPBridge(ctx context.Context, cfg *config.Config, stdin io.Reader, stdo
 		}
 	}()
 	log.Info("goi mcp: serving MCP over stdio", "url", cfg.URL, "server_version", c.ServerVersion(), "admin", cfg.MCPAdmin)
-	srv := mcpserver.New(remote.New(c), mcpserver.Options{
+	srv, err := mcpserver.New(remote.New(c), mcpserver.Options{
 		Version:        getVersion(),
 		Admin:          cfg.MCPAdmin,
 		MaxResultBytes: int64(cfg.MCPMaxResultBytes),
 		Logger:         log,
 	})
+	if err != nil {
+		return err
+	}
 	return srv.ServeIO(ctx, stdin, stdout)
 }
