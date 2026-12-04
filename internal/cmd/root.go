@@ -66,6 +66,7 @@ func newRootCmd(cfg *config.Config) *cobra.Command {
 		newDocsCmd(),
 		newHealthcheckCmd(cfg),
 		newClientCmd(cfg),
+		newUtilsCmd(cfg),
 	)
 	return root
 }

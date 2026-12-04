@@ -17,6 +17,11 @@ on when its setting is on. TCP uses TLS when --tls-cert and --tls-key are
 set; without them QUIC uses an in-memory self-signed certificate (logged
 as a WARN) and TCP is plaintext.
 
+Messages and group state are kept in ROOT_DIR/goi.db (SQLite), and the
+server holds ROOT_DIR/goi.lock while it runs, so a second server or
+"goi utils" on the same directory fails. STORAGE=memory keeps everything
+in memory instead (lost when the server stops).
+
 If any enabled listener fails to bind, the server stops the others and
 exits 1. SIGINT or SIGTERM closes every listener and connection; the
 server exits 0 within 10 seconds. See "goi docs config" for every setting.`,

@@ -18,6 +18,7 @@ import (
 	"github.com/hop-/goi/internal/config"
 	"github.com/hop-/goi/internal/server"
 	"github.com/hop-/goi/internal/store/memory"
+	"github.com/hop-/goi/internal/store/sqlite"
 )
 
 // StopTimeout bounds the shutdown after the run context ends.
@@ -129,11 +130,10 @@ func New(cfg config.Config, h server.ConnHandler, log *slog.Logger, opts ...Opti
 // buildBroker opens the store, builds the broker from cfg, and returns
 // the session handler that serves it.
 func (a *App) buildBroker(cfg config.Config, version string) (*server.SessionHandler, error) {
-	if cfg.Storage != config.StorageMemory {
-		return nil, fmt.Errorf("STORAGE %q: the SQLite store is not in this build yet; hint: run with STORAGE=memory (data is kept in memory only)", cfg.Storage)
+	store, err := a.openStore(cfg)
+	if err != nil {
+		return nil, err
 	}
-	a.log.Warn("STORAGE=memory: messages and group state are lost when the server stops")
-	store := memory.New()
 	b, err := broker.New(store, nil, nil, broker.Options{
 		Defaults: broker.TopicSettings{
 			MaxAge:     cfg.DefaultMaxAge,
@@ -158,6 +158,22 @@ func (a *App) buildBroker(cfg config.Config, version string) (*server.SessionHan
 		ServerVersion:   version,
 		Log:             a.log,
 	}, nil
+}
+
+// openStore opens the configured store: SQLite in ROOT_DIR, holding the
+// data-directory lock until the store is closed (R-29, R-30), or memory,
+// whose data is lost on restart.
+func (a *App) openStore(cfg config.Config) (broker.Store, error) {
+	if cfg.Storage == config.StorageMemory {
+		a.log.Warn("STORAGE=memory: messages and group state are lost when the server stops")
+		return memory.New(), nil
+	}
+	s, err := sqlite.Open(context.Background(), cfg.RootDir, sqlite.Options{Logger: a.log})
+	if err != nil {
+		return nil, fmt.Errorf("opening the store (STORAGE=%s, ROOT_DIR=%s): %w", cfg.Storage, cfg.RootDir, err)
+	}
+	a.log.Info("storage", "engine", config.StorageSQLite, "path", s.Path(), "format", sqlite.FormatVersion)
+	return s, nil
 }
 
 // Listeners returns the app's listeners. Their addresses are set once
