@@ -1,0 +1,144 @@
+package testutil
+
+import (
+	"slices"
+	"sync"
+	"time"
+)
+
+// FakeClock is a manually advanced clock for tests of deadlines, retention
+// and long polls: time moves only through Advance and Set, and timers fire
+// when the clock passes their deadline. It is safe for concurrent use. Its
+// methods match the shape of a Now/After/AfterFunc clock interface, which
+// the broker defines where it consumes it.
+type FakeClock struct {
+	mu      sync.Mutex
+	cond    *sync.Cond // signalled when waiters change
+	now     time.Time
+	waiters []*fakeTimer
+}
+
+type fakeTimer struct {
+	at time.Time
+	ch chan time.Time // After; nil for AfterFunc
+	fn func()         // AfterFunc; nil for After
+}
+
+// NewFakeClock returns a clock set to start.
+func NewFakeClock(start time.Time) *FakeClock {
+	c := &FakeClock{now: start}
+	c.cond = sync.NewCond(&c.mu)
+	return c
+}
+
+// Now returns the clock's current time.
+func (c *FakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// After returns a channel that receives the clock's time once it has
+// advanced by d. d <= 0 fires immediately.
+func (c *FakeClock) After(d time.Duration) <-chan time.Time {
+	ch := make(chan time.Time, 1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d <= 0 {
+		ch <- c.now
+		return ch
+	}
+	c.addLocked(&fakeTimer{at: c.now.Add(d), ch: ch})
+	return ch
+}
+
+// FakeStopper cancels an AfterFunc.
+type FakeStopper struct {
+	c *FakeClock
+	t *fakeTimer
+}
+
+// Stop prevents the function from running and reports whether it did so
+// (false when it already ran or was stopped).
+func (s FakeStopper) Stop() bool {
+	s.c.mu.Lock()
+	defer s.c.mu.Unlock()
+	i := slices.Index(s.c.waiters, s.t)
+	if i < 0 {
+		return false
+	}
+	s.c.waiters = slices.Delete(s.c.waiters, i, i+1)
+	s.c.cond.Broadcast()
+	return true
+}
+
+// AfterFunc runs f in its own goroutine once the clock has advanced by d
+// (d <= 0: at the next Advance or Set).
+func (c *FakeClock) AfterFunc(d time.Duration, f func()) FakeStopper {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{at: c.now.Add(d), fn: f}
+	c.addLocked(t)
+	return FakeStopper{c: c, t: t}
+}
+
+func (c *FakeClock) addLocked(t *fakeTimer) {
+	c.waiters = append(c.waiters, t)
+	c.cond.Broadcast()
+}
+
+// Advance moves the clock forward by d and fires every timer that is due,
+// in deadline order.
+func (c *FakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	t := c.now.Add(d)
+	c.mu.Unlock()
+	c.Set(t)
+}
+
+// Set moves the clock to t (never backwards: an earlier t is ignored) and
+// fires every timer that is due, in deadline order.
+func (c *FakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	if t.After(c.now) {
+		c.now = t
+	}
+	now := c.now
+	var due, rest []*fakeTimer
+	for _, w := range c.waiters {
+		if !w.at.After(now) {
+			due = append(due, w)
+		} else {
+			rest = append(rest, w)
+		}
+	}
+	c.waiters = rest
+	c.cond.Broadcast()
+	c.mu.Unlock()
+
+	slices.SortStableFunc(due, func(a, b *fakeTimer) int { return a.at.Compare(b.at) })
+	for _, w := range due {
+		if w.ch != nil {
+			w.ch <- now // buffered, never blocks
+		} else {
+			go w.fn()
+		}
+	}
+}
+
+// Waiters returns the number of pending After and AfterFunc timers.
+func (c *FakeClock) Waiters() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.waiters)
+}
+
+// BlockUntil waits until at least n timers are pending, so a test can
+// advance the clock only after the code under test started waiting.
+func (c *FakeClock) BlockUntil(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for len(c.waiters) < n {
+		c.cond.Wait()
+	}
+}

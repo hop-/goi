@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "goi": {
+      "type": "stdio",
+      "command": "goi",
+      "args": ["mcp", "--url", "tcp://127.0.0.1:4554"],
+      "env": {
+        "MCP_ADMIN": "false"
+      }
+    }
+  }
+}

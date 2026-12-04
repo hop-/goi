@@ -1,0 +1,295 @@
+// goi wire protocol v1: broker requests and results (spec §4.4) and the
+// shared data messages.
+//
+// Conventions:
+//   - Offsets are 1-based int64; 0 means "none" (spec §1).
+//   - Times are Unix milliseconds (int64, *_ms); durations are
+//     milliseconds (int64, *_ms).
+//   - Field numbers are never reused (spec §4.6). A removed field's number
+//     and name go into a `reserved` statement. Fields 1–15 are kept for the
+//     fields sent most often; new fields take the next free number.
+syntax = "proto3";
+
+package goi.v1;
+
+option go_package = "github.com/hop-/goi/api/goi/v1;goiv1";
+
+// Message is a stored message.
+message Message {
+  int64 offset = 1;
+  int64 published_at_ms = 2;
+  map<string, string> headers = 3;
+  bytes payload = 4;
+}
+
+// Headers wraps a header map as one message, for stores that keep headers
+// as a single protobuf blob.
+message Headers {
+  map<string, string> entries = 1;
+}
+
+// NewMessage is a message to publish.
+message NewMessage {
+  map<string, string> headers = 1;
+  bytes payload = 2;
+}
+
+// Delivery is one hand-out of a message to a consumer of a group.
+message Delivery {
+  string topic = 1;
+  int64 offset = 2;
+  int64 published_at_ms = 3;
+  map<string, string> headers = 4;
+  bytes payload = 5;
+  // The attempt number; pass it back in AckItem.delivery_count.
+  uint32 delivery_count = 6;
+  int64 ack_deadline_ms = 7;
+}
+
+// TopicSettings are the per-topic settings (R-19).
+message TopicSettings {
+  // 0 = keep forever.
+  int64 max_age_ms = 1;
+  // 0 = no cap.
+  int64 max_messages = 2;
+  // 1 s – 12 h.
+  int64 ack_wait_ms = 3;
+  // 0 = unlimited attempts, no DLQ.
+  uint32 max_deliver = 4;
+}
+
+// TopicSettingsUpdate changes some topic settings; unset fields keep their
+// value (or take the default, on CreateTopic).
+message TopicSettingsUpdate {
+  optional int64 max_age_ms = 1;
+  optional int64 max_messages = 2;
+  optional int64 ack_wait_ms = 3;
+  optional uint32 max_deliver = 4;
+}
+
+// TopicInfo describes a topic.
+message TopicInfo {
+  string name = 1;
+  int64 created_at_ms = 2;
+  TopicSettings settings = 3;
+}
+
+// GroupInfo describes a group.
+message GroupInfo {
+  string topic = 1;
+  string name = 2;
+  int64 created_at_ms = 3;
+  int64 next_offset = 4;
+}
+
+// Empty is the result of requests that return nothing.
+message Empty {}
+
+// Publish appends messages to a topic as one batch (R-18, R-20).
+message Publish {
+  string topic = 1;
+  repeated NewMessage messages = 2;
+}
+
+// PublishResult lists the offsets of the published messages, in order.
+message PublishResult {
+  repeated int64 offsets = 1;
+}
+
+// Start is where a new group begins (R-9).
+enum Start {
+  // The default: the topic's earliest available offset.
+  START_UNSPECIFIED = 0;
+  START_EARLIEST = 1;
+  START_LATEST = 2;
+}
+
+// Fetch hands out messages to a consumer of a group (R-3, R-9, R-11, R-21).
+message Fetch {
+  string topic = 1;
+  string group = 2;
+  // 1–1,000; 0 means 1.
+  uint32 max = 3;
+  // 0 returns at once; capped at 30 s.
+  int64 wait_ms = 4;
+  // For a new group only.
+  Start start = 5;
+}
+
+// FetchResult holds the deliveries; empty when the wait ran out.
+message FetchResult {
+  repeated Delivery deliveries = 1;
+}
+
+// AckItem names one delivery attempt (R-5): an offset and the
+// delivery_count its Delivery carried. delivery_count 0 means any attempt.
+message AckItem {
+  int64 offset = 1;
+  uint32 delivery_count = 2;
+}
+
+// Ack removes the matching items from the group's in-flight messages (R-5).
+message Ack {
+  string topic = 1;
+  string group = 2;
+  repeated AckItem items = 3;
+}
+
+// AckResult splits the items' offsets into acked and not pending.
+message AckResult {
+  repeated int64 acked = 1;
+  repeated int64 not_pending = 2;
+}
+
+// Nack makes the matching items eligible again after delay_ms, or
+// dead-letters them with dead_letter (R-6).
+message Nack {
+  string topic = 1;
+  string group = 2;
+  repeated AckItem items = 3;
+  int64 delay_ms = 4;
+  bool dead_letter = 5;
+}
+
+// NackResult splits the items' offsets into nacked and not pending.
+message NackResult {
+  repeated int64 nacked = 1;
+  repeated int64 not_pending = 2;
+}
+
+// Extend resets the matching items' deadline to now + ack_wait (R-7).
+message Extend {
+  string topic = 1;
+  string group = 2;
+  repeated AckItem items = 3;
+}
+
+// ExtendResult splits the items' offsets into extended and not pending.
+message ExtendResult {
+  repeated int64 extended = 1;
+  repeated int64 not_pending = 2;
+}
+
+// Peek reads messages without touching any group.
+message Peek {
+  string topic = 1;
+  int64 from_offset = 2;
+  // 1–1,000; 0 means 1.
+  uint32 max = 3;
+}
+
+// PeekResult holds the messages read.
+message PeekResult {
+  repeated Message messages = 1;
+}
+
+// ListTopics lists every topic.
+message ListTopics {}
+
+// TopicList is the ListTopics result.
+message TopicList {
+  repeated TopicInfo topics = 1;
+}
+
+// TopicStats asks for one topic's statistics.
+message TopicStats {
+  string topic = 1;
+}
+
+// TopicStatsResult is the TopicStats result.
+message TopicStatsResult {
+  TopicInfo topic = 1;
+  // Earliest available offset; 0 when the topic is empty.
+  int64 first_offset = 2;
+  int64 next_offset = 3;
+  int64 count = 4;
+  int64 bytes = 5;
+  repeated string groups = 6;
+}
+
+// ListGroups lists the groups of a topic.
+message ListGroups {
+  string topic = 1;
+}
+
+// GroupList is the ListGroups result.
+message GroupList {
+  repeated GroupInfo groups = 1;
+}
+
+// GroupStats asks for one group's statistics.
+message GroupStats {
+  string topic = 1;
+  string group = 2;
+}
+
+// GroupStatsResult is the GroupStats result.
+message GroupStatsResult {
+  GroupInfo group = 1;
+  int64 ack_floor = 2;
+  int64 pending = 3;
+  int64 expired = 4;
+  int64 lag = 5;
+}
+
+// CreateTopic creates a topic (admin). Result: TopicInfo.
+message CreateTopic {
+  string topic = 1;
+  TopicSettingsUpdate settings = 2;
+}
+
+// UpdateTopic changes a topic's settings (admin). Result: TopicInfo.
+message UpdateTopic {
+  string topic = 1;
+  TopicSettingsUpdate settings = 2;
+}
+
+// DeleteTopic deletes a topic, not its DLQ (admin, R-22). Result: Empty.
+message DeleteTopic {
+  string topic = 1;
+}
+
+// PurgeTopic deletes every message of a topic (admin, R-14). Result: Empty.
+message PurgeTopic {
+  string topic = 1;
+}
+
+// ResetKind is where ResetGroup moves a group's cursor (R-15).
+enum ResetKind {
+  // Invalid: the request must name a target.
+  RESET_KIND_UNSPECIFIED = 0;
+  RESET_KIND_EARLIEST = 1;
+  RESET_KIND_LATEST = 2;
+  // ResetGroup.offset.
+  RESET_KIND_OFFSET = 3;
+  // The first message with published_at >= ResetGroup.timestamp_ms.
+  RESET_KIND_TIME = 4;
+}
+
+// ResetGroup moves a group's cursor and clears its pending messages
+// (admin, R-15). Result: GroupInfo.
+message ResetGroup {
+  string topic = 1;
+  string group = 2;
+  ResetKind kind = 3;
+  int64 offset = 4;
+  int64 timestamp_ms = 5;
+}
+
+// DeleteGroup deletes a group (admin). Result: Empty.
+message DeleteGroup {
+  string topic = 1;
+  string group = 2;
+}
+
+// ReplayDLQ moves messages from <topic>.dlq back to <topic> (admin, R-16).
+message ReplayDLQ {
+  string topic = 1;
+  // 1–1,000; 0 means 1,000.
+  uint32 max = 2;
+}
+
+// ReplayResult is the ReplayDLQ result.
+message ReplayResult {
+  uint32 count = 1;
+}

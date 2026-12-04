@@ -1,0 +1,120 @@
+# Wire protocol, server sessions and the Go client
+
+goi's program-facing protocol (v1): protobuf frames over one bidirectional byte stream, on QUIC or
+TCP (plain or TLS). Schema in `proto/goi/v1/`, framing and handshake in `internal/wire/`, the
+server side in `internal/server/`, the client in `client/`. See [PROJECT.md](PROJECT.md) for the
+big picture and [BROKER.md](BROKER.md) for what requests do. User-facing summary:
+`goi docs protocol` (`internal/docs/topics/protocol.md`).
+
+## Transports (`internal/server`)
+
+| Transport | Listener | Notes |
+| --- | --- | --- |
+| QUIC (UDP) | `NewQUICListener(addr, tlsConf, idleTimeout, h, log)` (`quic.go`) | ALPN `goi/1` (`server.ALPN`); one bidirectional stream per connection carries every frame; always TLS — without `TLS_CERT`/`TLS_KEY` the app uses `SelfSignedCert` (`cert.go`) |
+| TCP | `NewTCPListener(addr, tlsConf, h, log)` (`tcp.go`) | TLS when a config is given, plaintext otherwise; `Transport()` is `tls` or `tcp` |
+
+Both bind in `Listen(ctx)`, accept in `Serve(ctx)` with backoff on temporary errors
+(`conn.go` `nextBackoff`), run each connection's `ConnHandler.Handle` in its own goroutine under
+`recover()` (`serveConn`: a panic ends only that connection, R-27), and close every open
+connection when the context ends (`connSet.closeAll`). A QUIC connection close lingers 1 s so the
+last frames (GoAway) reach the peer.
+
+## Framing (`internal/wire/frame.go`, R-23)
+
+- Frame = 4-byte big-endian length `n` + `n` bytes of `goiv1.Frame`. `n = 0` → `ErrEmptyFrame`;
+  `n > maxFrameBytes` → `ErrFrameTooLarge` before any allocation; bad protobuf →
+  `ErrMalformedFrame` (nesting capped at 32).
+- `MaxFrameBytes(maxMessageBytes)` = `4 × MAX_MESSAGE_BYTES + 64 KiB`.
+- `ReadFrame`, `DecodeFrame`, `AppendFrame`, `WriteFrame`. `FuzzFrameDecode` fuzzes decoding.
+
+`Frame` has `request_id` (field 1) and a `oneof body`. Field-number ranges are fixed in
+`frame.proto`: 2–15 connection messages (`Hello`, `Welcome`, `Error`, `Ping`, `Pong`, `GoAway`),
+16–63 requests, 64–127 responses, 128+ reserved. Field numbers are never reused.
+
+## Handshake (`internal/wire/handshake.go`, R-28)
+
+- The client's first frame is `Hello{protocol_version, client_name, client_version, auth_token,
+  compressions[]}`; the server answers `Welcome{protocol_version, server_version, session_id,
+  compression, max_message_bytes, max_frame_bytes, idle_timeout_ms}` or
+  `Error{unsupported_protocol, supported_versions}` and closes. Any other first frame →
+  `invalid_argument` and close. Timeout `HandshakeTimeout` (10 s).
+- `SupportedProtocolVersions` = `[1]`; `Supports(v)`. Compression: `NegotiateCompression` picks
+  the first offered that the server supports; only `none` exists (`SupportedCompressions`).
+- `ServerHandshake(s, maxFrameBytes, welcome)` and `ClientHandshake(s, hello, maxFrameBytes)`.
+- `auth_token` becomes the session's `broker.Principal` (`WithPrincipal`); `AllowAll` ignores it.
+
+## Requests (`proto/goi/v1/broker.proto`)
+
+| Request | Response | Broker method |
+| --- | --- | --- |
+| `Publish{topic, messages}` | `PublishResult{offsets}` | `Publish` |
+| `Fetch{topic, group, max, wait_ms, start}` | `FetchResult{deliveries}` | `Fetch` |
+| `Ack` / `Nack{…, delay_ms, dead_letter}` / `Extend` with `items[{offset, delivery_count}]` | `…Result{acked/nacked/extended, not_pending}` | `Ack`, `Nack`, `Extend` |
+| `Peek{topic, from_offset, max}` | `PeekResult{messages}` | `Peek` |
+| `ListTopics`, `TopicStats`, `ListGroups`, `GroupStats` | `TopicList`, `TopicStatsResult`, `GroupList`, `GroupStatsResult` | same names |
+| `CreateTopic`, `UpdateTopic`, `DeleteTopic`, `PurgeTopic`, `ResetGroup`, `DeleteGroup`, `ReplayDLQ` | `TopicInfo`, `Empty`, `GroupInfo`, `ReplayResult{count}` | same names (always available on the wire; MCP gates them) |
+
+Headers are `goiv1.Headers` (a map); times are Unix milliseconds.
+
+## Errors (`internal/wire/errors.go`)
+
+`Error{code, message, details}`. `CodeOf(err)` maps broker sentinels to `goiv1.ErrorCode`
+(`not_found`, `already_exists`, `invalid_name`, `invalid_argument`, `limit_exceeded`,
+`permission_denied`, `unsupported_protocol`, `unavailable`, `cancelled`, `internal`); `CodeText`
+and `ParseCode` convert to and from the strings. `wire.Error` unwraps to the matching sentinel, so
+`errors.Is(err, broker.ErrNotFound)` works across the wire. `ErrUnsupportedProtocol` is the wire's
+own sentinel.
+
+## Server sessions (`internal/server/session.go`, `requests.go`)
+
+`SessionHandler{Broker, MaxMessageBytes, IdleTimeout, MaxInflight, ServerVersion, Log}` is the
+app's `ConnHandler`; `server.Broker` (`requests.go`) is the interface it consumes.
+
+- After the handshake, a reader loop decodes frames; each request runs in its own goroutine,
+  bounded by `MaxInflight` (`MAX_INFLIGHT_REQUESTS`, 64): at the limit the reader stops reading
+  (R-24).
+- One writer goroutine per connection writes every frame, with `IDLE_TIMEOUT` write deadlines
+  (`Conn.SetWriteDeadline`), so frames never interleave.
+- `Ping` → `Pong`; no frame for `IDLE_TIMEOUT` (60 s) → `GoAway{idle_timeout}` and close (R-25).
+- Non-request frames from the client (a second Hello, a response type) → `Error` or close (R-27);
+  a panic in a request handler is recovered, answered as `internal`, and ends only that
+  connection (`serveRequest`).
+- `Shutdown(ctx)` (R-26): `GoAway{shutting_down}` on every session, waiting fetches return empty,
+  in-flight requests finish within `DrainTimeout` (8 s), then the app closes the listeners.
+- `FuzzSession` (`fuzz_test.go`) feeds arbitrary bytes to a session over an in-memory pipe.
+
+## Go client (`client/`)
+
+Public API, safe for concurrent use; one connection multiplexes every request.
+
+| File | Contents |
+| --- | --- |
+| `dial.go` | `Dial` URL parsing (`quic://`, `tls://`, `tcp://`; `DefaultPort` 4554), options `WithName`, `WithAuthToken`, `WithTLSConfig`, `WithCAFile`, `WithInsecureSkipVerify`; no fallback between transports; TLS verified by default |
+| `client.go` | `Dial`, `Close` (= `Shutdown` with 10 s), `Shutdown(ctx)`, `ServerVersion`, `SessionID`, `MaxMessageBytes`; reader and writer goroutines, request IDs, keepalive, GoAway handling |
+| `requests.go` | `Publish`, `Fetch`, `Ack`/`Nack`/`Extend` (low-level `[]AckItem`), `Peek`, stats, admin; `Delivery.Ack/Nack/DeadLetter/Extend` send their own `DeliveryCount` |
+| `consume.go` | `Consume(ctx, topic, group, handler, ConsumeOptions)`: fetch loop, `Concurrency` handlers, nil → ack, error → nack after `NackDelay`; returns nil when ctx ends |
+| `types.go` | `Message`, `StoredMessage`, `Start`, options, results, stats |
+| `errors.go` | `*client.Error{Code, Message}`; re-exported sentinels (`ErrNotFound`, `ErrUnavailable`, …) plus `ErrClosed`, `ErrNotPending`, `ErrProtocol`, `ErrUnsupportedProtocol` |
+
+Behaviour worth knowing:
+
+- Keepalive: the client pings every `IDLE_TIMEOUT/3` (from `Welcome`) and answers server pings;
+  no frame for `IDLE_TIMEOUT` means the connection is lost.
+- `GoAway`: new calls fail with `ErrUnavailable`; the client closes once outstanding answers
+  arrive.
+- `Shutdown(ctx)` half-closes the stream (long polls end early, empty), waits for answers, then
+  closes; no sleeps.
+- `Delivery.Ack` on a redelivered message's old attempt returns `ErrNotPending`.
+
+`goi client …` (`internal/cmd/client.go`) and `goi mcp` (`internal/mcpserver/remote`) are both
+built on this package.
+
+## Changing the protocol
+
+1. Edit `proto/goi/v1/*.proto` within the field-number ranges; never reuse a number (add
+   `reserved`). Run `make proto` and commit `api/goi/v1` (CI `proto` job runs `make proto-check`).
+2. Map the new request in `internal/server/requests.go` (and `server.Broker` if a broker method is
+   new), add the client method in `client/requests.go`, and a `goi client` command if useful.
+3. Incompatible changes need a new protocol version in `wire.SupportedProtocolVersions`
+   (`goi version --json` reports it) and the handshake test.
+4. Keep `FuzzFrameDecode`/`FuzzSession` seeds passing; add a seed for the new body.

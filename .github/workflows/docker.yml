@@ -1,0 +1,159 @@
+# Builds the goi Docker image and smoke-tests it.
+#
+# - pull_request touching the image inputs: lint the Dockerfile, build
+#   linux/amd64 and smoke-test it. Nothing is pushed and no secrets are
+#   used, so PRs from forks run it too.
+# - push of a v* tag: validate the tag, then the same build and smoke test
+#   with VERSION=<tag>.
+#
+# Publishing is disabled: where release images go (Docker Hub, GHCR, or
+# nowhere yet) is an open question of plan 018
+# (ai-docs/plans/018-goi-restructure-and-v1-spec/tech-approach.md, "Open
+# questions"). Once it is answered, add login and a multi-arch
+# (linux/amd64, linux/arm64) build-push step after the smoke test, as
+# cachydb's docker.yml does. See dev-docs/DEVELOPMENT.md, "Releasing".
+name: docker
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+      - "go.mod"
+      - "go.sum"
+      - "**/*.go"
+      - "internal/docs/topics/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded PR runs; never cancel a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SMOKE_IMAGE: goi:test
+  SMOKE_CONTAINER: goi-smoke
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve the version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            tag="$GITHUB_REF_NAME"
+            if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::'$tag' is not a release tag like v1.2.3"
+              exit 1
+            fi
+            version="$tag"
+          else
+            version="v0.0.0-pr.${PR_NUMBER}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version"
+
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          # The PR head for pull_request, the pushed tag otherwise.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref }}
+          persist-credentials: false
+
+      - name: Lint the Dockerfile
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the smoke-test image (linux/amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          # The local image store cannot hold attestations.
+          provenance: false
+          tags: ${{ env.SMOKE_IMAGE }}
+          labels: |
+            org.opencontainers.image.title=goi
+            org.opencontainers.image.description=Lightweight message queue over QUIC and TCP with a built-in MCP server
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          # Fork PRs may not be allowed to write the cache; that must not
+          # fail the build.
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: "Smoke test: runs as UID 65532"
+        run: |
+          user="$(docker image inspect -f '{{.Config.User}}' "$SMOKE_IMAGE")"
+          echo "image user: $user"
+          [ "$user" = "65532:65532" ]
+
+      - name: "Smoke test: server starts and becomes healthy"
+        run: |
+          docker run -d --name "$SMOKE_CONTAINER" \
+            -p 4554:4554/tcp -p 4554:4554/udp -p 4555:4555/tcp "$SMOKE_IMAGE"
+          for _ in $(seq 1 30); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' "$SMOKE_CONTAINER")"
+            echo "health: $status"
+            if [ "$status" = "healthy" ]; then exit 0; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' "$SMOKE_CONTAINER")" != "true" ]; then
+              echo "::error::the container exited"
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "::error::the container did not become healthy within 30s"
+          exit 1
+
+      - name: "Smoke test: goi healthcheck"
+        run: docker exec "$SMOKE_CONTAINER" /usr/local/bin/goi healthcheck
+
+      - name: "Smoke test: GET /healthz"
+        run: |
+          curl -fsS --max-time 5 http://127.0.0.1:4555/healthz
+          echo
+
+      - name: "Smoke test: version --json reports the tag"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          out="$(docker run --rm "$SMOKE_IMAGE" version --json)"
+          echo "$out"
+          echo "$out" | jq -e --arg v "$VERSION" '.version == $v'
+
+      - name: "Smoke test: clean docker stop"
+        run: |
+          start="$(date +%s)"
+          docker stop -t 15 "$SMOKE_CONTAINER"
+          elapsed="$(( $(date +%s) - start ))"
+          code="$(docker inspect -f '{{.State.ExitCode}}' "$SMOKE_CONTAINER")"
+          echo "stopped in ${elapsed}s with exit code $code"
+          [ "$code" = "0" ]
+          [ "$elapsed" -lt 15 ]
+
+      - name: "Smoke test: container logs"
+        if: always()
+        run: docker logs "$SMOKE_CONTAINER" 2>&1 || true
+
+  # Publishing is intentionally absent; see the comment at the top. Until
+  # the registry question in plan 018 is answered, a v* tag builds and
+  # smoke-tests the image only.

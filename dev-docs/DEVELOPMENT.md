@@ -1,0 +1,138 @@
+# Development guide
+
+How to build, test, change and release goi. Read [PROJECT.md](PROJECT.md) first.
+
+## Prerequisites
+
+- Go 1.27 or later (`go.mod`: `go 1.27`; CI also runs the current stable Go).
+- Docker, only for the image (`Dockerfile`).
+- Nothing else: buf and staticcheck run through `go run` at pinned versions.
+
+## Quick start
+
+```bash
+go build ./...
+go test -race ./...                  # everything, incl. test/e2e (builds the binary)
+make lint                            # build, gofmt, vet, staticcheck, go mod tidy -diff
+make cover                           # race tests with coverage + per-package 80% gate
+go run . --storage memory            # a throwaway server on 127.0.0.1:4554 / :4555
+go run ./examples/producer -n 5 && go run ./examples/consumer -n 5
+```
+
+## Rules
+
+- `ctx context.Context` first, never stored in a struct. Every goroutine has an exit path
+  (context, closed channel or WaitGroup) and is joined on shutdown.
+- Check every error; wrap with `%w`; return the broker sentinels (`internal/broker/errors.go`) so
+  transports map them with `errors.Is`. No panics in library code.
+- Accept interfaces, return concrete types; interfaces live where they are consumed
+  (`server.Broker` in `internal/server`, `mcpserver.Backend`, `app.Listener`/`Drainer`).
+- Time in the broker comes from its `Clock`; tests use the fake clock in `internal/testutil`
+  instead of sleeping.
+- Logging is `log/slog` with attributes (`topic`, `group`, `offset`, `session`, `remote`,
+  `transport`). In `goi mcp`, stdout is the MCP channel: log to stderr only.
+- CLI conventions: `RunE`, `Error:` once, Examples in every help (see [CLI.md](CLI.md)).
+- Format with `gofmt`; lint with `go vet` and staticcheck v0.8.2 (`make lint`; CI runs the same
+  command — change both together). Suppress a finding only with `//lint:ignore <check> <reason>`.
+- Dependencies: only with a reason; prefer the standard library. Run `go mod tidy`.
+- Proto: never reuse a field number; regenerate with `make proto` and commit `api/goi/v1`.
+- Commit messages describe the change; no tool attribution lines.
+
+## Key patterns
+
+| Change | Where | See |
+| --- | --- | --- |
+| A delivery rule or broker behaviour | `internal/broker`, `storetest` if the contract changes | [BROKER.md](BROKER.md#changing-the-broker) |
+| A wire request | `proto/goi/v1`, `make proto`, `internal/server/requests.go`, `client/requests.go`, `goi client` | [PROTOCOL.md](PROTOCOL.md#changing-the-protocol) |
+| An MCP tool | `internal/mcpserver/tools.go`, `handlers.go`, both backends | [MCP.md](MCP.md#adding-or-changing-a-tool) |
+| A command or setting | `internal/cmd`, `internal/config/settings.go` | [CLI.md](CLI.md#adding-a-command-or-setting) |
+| The storage format | `internal/store/sqlite` schema, migration, `FormatVersion` | [STORAGE.md](STORAGE.md#changing-the-storage-format) |
+| Agent docs | `internal/docs/topics/*.md` | [CLI.md](CLI.md#agent-docs-topics-internaldocs) |
+
+Compatibility markers that must change together with incompatible changes:
+`wire.SupportedProtocolVersions` (wire), `sqlite.FormatVersion` + a migration (storage), the MCP
+protocol from the SDK. `goi version --json` reports all three.
+
+## Testing
+
+[TESTING.md](../TESTING.md) is the full description; in short:
+
+- Unit tests in every package; `storetest.Run` conformance for both stores; in-process end-to-end
+  tests in `internal/app`, `internal/cmd`, `internal/mcpserver/remote`.
+- `test/e2e` builds the binary with the test's own toolchain (`runtime.GOROOT()`) and runs it:
+  SIGKILL durability (`TestR12KillLosesNoAcknowledgedPublish`) and SIGTERM exit 0
+  (`TestSIGTERMExitsZero`). `-short` skips the build and these tests.
+- Fuzz: `FuzzFrameDecode` (`internal/wire`), `FuzzSession` (`internal/server`); seeds run in
+  `go test`, CI fuzzes 30 s each, `nightly.yml` 5 min each plus a `-race` stress loop.
+- **Rule map:** every spec rule R-1–R-37 must be named by a test (`TestR<n>…` or a `// R-n`
+  comment) and listed in TESTING.md's table; `test/rules` (`TestRuleMap`) fails otherwise, and
+  when the table names a test that doesn't exist.
+- Coverage: `make cover` → `scripts/coverage-gate.sh` (≥ 80% per package; `api/goi/v1`,
+  `examples/*` and `main` excluded; packages without statements skipped).
+- Tests use only `testing`, temp dirs, `STORAGE=memory` or a temp `ROOT_DIR`, port 0 or
+  `testutil.FreeTCPPort`, `MCP_HTTP=false` unless the test is about MCP HTTP. Always run with
+  `-race`.
+
+## CI (`.github/workflows/`)
+
+| Workflow | Trigger | Jobs |
+| --- | --- | --- |
+| `test.yml` | PRs, pushes to `master`, manual | lint; `go test -race` on min and stable Go plus a `CGO_ENABLED=0` build; coverage gate; buf lint + generated code up to date; 30 s of each fuzz target |
+| `nightly.yml` | daily 03:41 UTC, manual | every fuzz target for 5 min; the suite repeated under `-race` |
+| `docker.yml` | `v*` tags; PRs touching the image inputs | tag check, hadolint, build `linux/amd64` with `VERSION`, smoke test |
+
+The Makefile targets run the same commands as CI; change both together.
+
+## Releasing
+
+Releases are git tags `vX.Y.Z` (optional `-prerelease`). No release has been cut yet.
+
+1. **Before tagging:** `test` is green on the release commit, and the latest `nightly` run too
+   (or run the fuzz targets locally). Update the README if user-visible behaviour changed.
+2. **Tag and push** `vX.Y.Z`. `docker.yml` then:
+   - validates the tag and lints the `Dockerfile` (hadolint);
+   - builds `linux/amd64` with `VERSION=<tag>` (stamped into `cmd.Version`);
+   - smoke-tests the image without secrets: user `65532:65532`; the container becomes healthy
+     (Docker `HEALTHCHECK` = `goi healthcheck`); `goi healthcheck` via `docker exec`;
+     `GET /healthz`; `version --json` reports the tag; `docker stop -t 15` exits 0 in under 15 s.
+3. **Publishing is disabled.** Where images go (Docker Hub, GHCR, or nowhere yet) is an open
+   question for the project owner. When it is answered, add login, a multi-arch
+   (`linux/amd64,linux/arm64`) build-push with provenance and SBOM, and the registry secrets,
+   after the smoke test (cachydb's `docker.yml` is the model).
+4. **Compatibility fixture (every release):** after tagging, generate the release's fixture with
+   its own code using `internal/store/sqlite/compatgen` in a worktree of the tag, and commit it as
+   `internal/store/sqlite/testdata/compat/vX.Y.Z/` (exact commands in that directory's
+   `README.md`). `TestCompatFixtures` then checks that every later version reads it. Never edit
+   or regenerate an existing fixture.
+
+Local image check (what the smoke test does):
+
+```bash
+docker build --build-arg VERSION=v0.0.0-test -t goi:test .
+docker run --rm goi:test version --json          # "version": "v0.0.0-test"
+docker run -d --name goi-smoke goi:test && sleep 15 && docker inspect -f '{{.State.Health.Status}}' goi-smoke
+docker stop -t 15 goi-smoke && docker inspect -f '{{.State.ExitCode}}' goi-smoke   # 0
+docker rm goi-smoke
+```
+
+**Image maintenance:** the `golang:1.27` builder and `gcr.io/distroless/static-debian12:nonroot`
+base are pinned by digest (comments name the tags); bump them together with `go.mod`'s Go version.
+The workflow's actions are pinned to major tags (hadolint-action to a full version).
+
+## Format changes
+
+- **Wire:** additive fields within the reserved ranges are compatible; anything else needs a new
+  protocol version (handshake negotiates it, R-28).
+- **Storage:** new `FormatVersion`, a migration from the previous version, and all committed
+  fixtures still passing ([STORAGE.md](STORAGE.md#changing-the-storage-format)).
+- **MCP:** tool names, inputs and outputs are part of the agent contract; the generated `tools`
+  topic shows the change.
+
+## Known limitations
+
+- No authentication: `broker.AllowAll` and the pass-through MCP `Auth` hook are seams only. Bind
+  to a trusted network (the Docker image listens on `0.0.0.0`).
+- Compression: only `none`. One QUIC stream per connection. No metrics export.
+- The data-directory lock is a no-op (with a WARN) on platforms without flock (Windows).
+- `goi mcp` cancels requests still in flight when stdin closes (SDK behaviour).
+- No release and no compatibility fixture yet (`TestCompatFixtures` skips); no published image.

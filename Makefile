@@ -1,68 +1,45 @@
-# Shell
-SHELL ?= /bin/sh
-# Out directory
-OUT_DIR ?= bin
-# Cmd directory
-CMD_DIR ?= cmd
+# goi — the same commands CI runs (.github/workflows/test.yml).
 
-# name of executable (program)
-execable := goi
+GO          ?= go
+OUT_DIR     ?= bin
+VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null)
+STATICCHECK ?= honnef.co/go/tools/cmd/staticcheck@v0.8.2
+COVER_OUT   ?= cover.out
+BUF         ?= github.com/bufbuild/buf/cmd/buf@v1.76.0
 
-# setting colored output
-NOCOLORS := 0
-NOCOLORS := $(shell tput colors 2> /dev/null)
-ifeq ($(shell test $(NOCOLORS) -ge 8 2> /dev/null; echo $$?), 0)
-    BOLD := $(shell tput bold)
-    RCOLOR := $(shell tput sgr0)
-    BLACK := $(shell tput setaf 0)
-    RED := $(shell tput setaf 1)
-    GREEN := $(shell tput setaf 2)
-    YELLOW := $(shell tput setaf 3)
-    BLUE := $(shell tput setaf 4)
-    MAGENTA := $(shell tput setaf 5)
-    CYAN := $(shell tput setaf 6)
-    WHITE := $(shell tput setaf 7)
-endif
+.PHONY: all build test lint cover proto proto-check clean
 
-_default: _print_info _make_out_dir setup $(execable)
-	@echo "$(GREEN)Compiled.$(RCOLOR)"
-
-.PHONY: setup build test clean
-
-setup:
-	@echo "$(BOLD)$(MAGENTA)go mod download$(RCOLOR)"
-	@go mod download
+all: lint test build
 
 build:
-	@$(MAKE) --no-print-directory $(MAKEFILE)
-
-$(execable):
-	@echo "$(BOLD)$(GREEN)go build -o $(OUT_DIR)/$(execable) $(CMD_DIR)/$(execable)/main.go $(RCOLOR)"
-	@go build -o $(OUT_DIR)/$(execable) $(CMD_DIR)/$(execable)/main.go
+	CGO_ENABLED=0 $(GO) build -ldflags "-X github.com/hop-/goi/internal/cmd.Version=$(VERSION)" -o $(OUT_DIR)/goi .
 
 test:
-	@echo "$(BOLD)$(GREEN)go test $(RCOLOR)"
-	go test
+	$(GO) test -race ./...
+
+lint:
+	$(GO) build ./...
+	@unformatted="$$(gofmt -l .)"; if [ -n "$$unformatted" ]; then echo "files need gofmt:"; echo "$$unformatted"; exit 1; fi
+	$(GO) vet ./...
+	$(GO) run $(STATICCHECK) ./...
+	$(GO) mod tidy -diff
+
+# Per-package statement coverage gate (>= 80%; see scripts/coverage-gate.sh).
+cover:
+	$(GO) test -race -coverprofile=$(COVER_OUT) ./...
+	sh scripts/coverage-gate.sh $(COVER_OUT)
+
+# Regenerate api/goi/v1 from proto/ (buf.gen.yaml). buf is pinned and run
+# with "go run" so it stays out of go.mod; protoc-gen-go is the version in
+# go.mod.
+proto:
+	$(GO) run $(BUF) lint
+	$(GO) run $(BUF) generate
+
+# What CI checks: the schema lints and the committed code is up to date.
+proto-check: proto
+	git diff --exit-code api/
 
 clean:
-	@rm -rf $(OUT_DIR)
-	@echo "$(GREEN)Cleaned.$(RCOLOR)"
-
-_print_info:
-	@echo "$(BLUE)Default target to make $(GREEN)$(execable)$(RCOLOR)"
-	@echo "$(BLUE)For more info run $(MAGENTA)'make help'$(RCOLOR)"
-	@echo ""
-
-_make_out_dir:
-	@mkdir -p $(OUT_DIR)
-
-help info:
-	@echo "\nMakefile to build $(GREEN)$(execable)$(RCOLOR)\n"
-	@echo "------$(CYAN) Use the following targets $(RCOLOR)-----------------"
-	@echo "$(MAGENTA)<None>$(RCOLOR) | $(CYAN)build$(RCOLOR)\n\tto make the $(BOLD)$(GREEN)$(execable)$(RCOLOR)."
-	@echo "$(CYAN)setup$(RCOLOR)\n\tto setup to the build."
-	@echo "$(CYAN)test$(RCOLOR)\n\tto run tests."
-	@echo "$(CYAN)clean$(RCOLOR)\n\tto cleanup."
-	@echo "$(CYAN)help$(RCOLOR) | $(CYAN)info$(RCOLOR)\n\tto type this message."
-	@echo "--------------------------------------------------\n"
-	@echo "For more information please look into the Makefile.\n"
+	$(GO) clean
+	rm -f $(OUT_DIR)/goi $(COVER_OUT)

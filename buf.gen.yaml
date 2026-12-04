@@ -1,0 +1,10 @@
+# Generates api/goi/v1 (package goiv1) from proto/. protoc-gen-go runs as a
+# local plugin through "go run", so its version is the
+# google.golang.org/protobuf version in go.mod: no remote plugin, no
+# network beyond the module cache, and the generated code always matches
+# the runtime it imports.
+version: v2
+plugins:
+  - local: ["go", "run", "google.golang.org/protobuf/cmd/protoc-gen-go"]
+    out: api
+    opt: paths=source_relative

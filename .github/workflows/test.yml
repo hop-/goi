@@ -1,0 +1,192 @@
+# Go tests for every pull request and every push to master.
+#
+# - lint: build, gofmt, vet, staticcheck (pinned), and go.mod/go.sum
+#   tidiness.
+# - test: go test -race on the go.mod Go version and the current stable Go.
+# - coverage: every package at or above 80% statement coverage
+#   (scripts/coverage-gate.sh; excludes api/goi/v1, examples/* and main).
+# - proto: buf lint, and buf generate reproduces the committed api/goi/v1.
+# - fuzz: each wire fuzz target for 30 s (AC-14); nightly.yml runs longer.
+#
+# The same commands are the Makefile's lint, test and cover targets; change
+# both together. Longer fuzzing runs in nightly.yml.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  COVERAGE_FLOOR: "80"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: Build
+        run: go build ./...
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      # Pinned, and run with "go run" so it stays out of go.mod. The same
+      # command is in the Makefile's lint target; change both together.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+      - name: go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
+  proto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      # buf is pinned and run with "go run", as in the Makefile's proto
+      # target; change both together.
+      - name: buf lint
+        run: go run github.com/bufbuild/buf/cmd/buf@v1.76.0 lint
+
+      - name: Generated code is up to date
+        run: |
+          go run github.com/bufbuild/buf/cmd/buf@v1.76.0 generate
+          git diff --exit-code api/
+
+  test:
+    name: test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # "min" is the go directive in go.mod.
+        go: [min, stable]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          # go-version takes precedence over go-version-file when set.
+          go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
+          go-version-file: ${{ matrix.go == 'min' && 'go.mod' || '' }}
+          cache-dependency-path: go.sum
+
+      - name: Go version
+        run: go version
+
+      - name: go test -race
+        run: go test -race ./...
+
+      - name: Build without cgo
+        run: CGO_ENABLED=0 go build -o /tmp/goi . && /tmp/goi version --json
+
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: FuzzFrameDecode
+            package: ./internal/wire
+          - target: FuzzSession
+            package: ./internal/server
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: Fuzz for 30 s
+        run: go test -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime 30s ${{ matrix.package }}
+
+      - name: Upload new fuzz corpus entries
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: warn
+          retention-days: 14
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: Run the tests with coverage
+        run: go test -race -coverprofile=cover.out ./...
+
+      - name: Per-package coverage gate
+        run: sh scripts/coverage-gate.sh cover.out "$COVERAGE_FLOOR"
+
+      - name: Upload cover.out
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cover.out
+          path: cover.out
+          if-no-files-found: warn
+          retention-days: 14

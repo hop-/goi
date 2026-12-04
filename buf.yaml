@@ -1,0 +1,12 @@
+# buf configuration for goi's protobuf schema (spec §4.6). Run buf pinned
+# through "go run" (see the Makefile's proto target) so it stays out of
+# go.mod. "buf breaking" against master starts once v1 is tagged.
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE
