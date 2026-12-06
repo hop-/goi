@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/hop-/goi/internal/broker"
 )
 
 // Handler processes one delivery for Consume. Returning nil acks it;
@@ -29,16 +31,9 @@ type ConsumeOptions struct {
 	MaxBytes int64
 }
 
-// consumeWait is Consume's default long-poll wait: the server's cap
-// (R-11).
-const consumeWait = 30 * time.Second
-
 // settleTimeout bounds the ack or nack after a handler returns, which
 // runs even when Consume's context has ended.
 const settleTimeout = 10 * time.Second
-
-// maxFetch is the most deliveries one fetch returns (R-21).
-const maxFetch = 1000
 
 // Consume fetches deliveries of topic for group and runs handler on each,
 // up to opts.Concurrency at a time: a nil result acks the delivery, an
@@ -57,7 +52,7 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 	n := max(opts.Concurrency, 1)
 	wait := opts.Wait
 	if wait <= 0 {
-		wait = consumeWait
+		wait = broker.MaxWait // the server's cap (R-11)
 	}
 	slots := make(chan struct{}, n)
 	var wg sync.WaitGroup
@@ -81,7 +76,7 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 				break fill
 			}
 		}
-		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: min(free, maxFetch), Wait: wait, Start: opts.Start, MaxBytes: opts.MaxBytes})
+		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: min(free, broker.MaxFetchMessages), Wait: wait, Start: opts.Start, MaxBytes: opts.MaxBytes})
 		if err != nil {
 			for range free {
 				<-slots

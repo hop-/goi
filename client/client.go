@@ -582,8 +582,9 @@ func (c *Client) readLoop() {
 }
 
 // writeLoop writes requests and Pongs, one frame at a time, and sends a
-// keepalive Ping when nothing was written or read for a third of the idle
-// timeout (R-25). It stops after Shutdown's half-close or when the
+// keepalive Ping when nothing was written, or nothing was read, for a
+// third of the idle timeout (R-25): either direction being quiet is
+// enough. It stops after Shutdown's half-close or when the
 // connection ends.
 func (c *Client) writeLoop() {
 	defer close(c.writerDone)
