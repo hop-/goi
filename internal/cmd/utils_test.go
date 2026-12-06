@@ -295,6 +295,27 @@ func TestUtilsBadFormatAndHelp(t *testing.T) {
 	}
 }
 
+// F-025 (plan 019): stats and verify both open the store with NoUpgrade and
+// NoCreate, so neither ever upgrades or creates a database.
+func TestUtilsOpenWithoutUpgrade(t *testing.T) {
+	dir := seedStore(t)
+	var got []sqlite.Options
+	openSQLite = func(ctx context.Context, dir string, opts sqlite.Options) (*sqlite.Store, error) {
+		got = append(got, opts)
+		return sqlite.Open(ctx, dir, opts)
+	}
+	t.Cleanup(func() { openSQLite = sqlite.Open })
+	for _, sub := range []string{"stats", "verify"} {
+		got = nil
+		if code, _, errOut := run(t, context.Background(), nil, "utils", sub, "-R", dir); code != 0 {
+			t.Fatalf("utils %s: exit %d, stderr %q", sub, code, errOut)
+		}
+		if len(got) != 1 || !got[0].NoUpgrade || !got[0].NoCreate {
+			t.Errorf("utils %s opened the store with %+v, want one open with NoUpgrade and NoCreate", sub, got)
+		}
+	}
+}
+
 // F-030 (plan 019): a pending entry whose delivery count is 0 (given back,
 // waiting for redelivery) still counts as pending, and as expired only when
 // its deadline passed.
@@ -335,10 +356,8 @@ func TestUtilsStatsCountZeroPending(t *testing.T) {
 	t.Fatalf("no audit group in %+v", rep.Topics[0].Groups)
 }
 
-// F-025 (plan 019): stats opens with NoUpgrade like verify, so a file it
-// can't read as the current format is reported and its bytes stay as they
-// were. (Format 1 is the only format, so a newer-format file stands in for
-// a format stats must not touch.)
+// Stats reports a file it can't read (here a newer format) and leaves its
+// bytes as they were.
 func TestUtilsStatsLeavesOtherFormatUntouched(t *testing.T) {
 	dir := seedStore(t)
 	path := filepath.Join(dir, "goi.db")

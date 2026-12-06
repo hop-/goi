@@ -100,9 +100,14 @@ the server would upgrade, is reported as needing an upgrade (exit 1).`,
 // sqlite.ErrNeedsUpgrade and the format check only reads it), with notices
 // on stderr, and with the lock hint on ErrDataDirInUse. No offline utils
 // command changes the file's format.
+// openSQLite is sqlite.Open; tests swap it to see the options the utils
+// commands open with (goi has one storage format, so no file can show
+// whether NoUpgrade was set).
+var openSQLite = sqlite.Open
+
 func openOffline(ctx context.Context, stderr io.Writer, dir string) (*sqlite.Store, error) {
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	s, err := sqlite.Open(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: true})
+	s, err := openSQLite(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: true})
 	if errors.Is(err, sqlite.ErrDataDirInUse) {
 		return nil, fmt.Errorf(`%w (hint: a goi server is running on this data directory; inspect it with "goi client topics stats TOPIC", see "goi client --help")`, err)
 	}

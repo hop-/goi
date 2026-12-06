@@ -67,6 +67,18 @@ func runGateOn(t *testing.T, profile string, args ...string) (int, string) {
 	}
 }
 
+// rowOf returns the fields of rel's row in the gate's table.
+func rowOf(t *testing.T, out, rel string) []string {
+	t.Helper()
+	for _, l := range strings.Split(out, "\n") {
+		if f := strings.Fields(l); len(f) > 0 && f[0] == rel {
+			return f
+		}
+	}
+	t.Fatalf("no row for %q in:\n%s", rel, out)
+	return nil
+}
+
 // resultOf returns the result column of rel's row in the gate's table.
 func resultOf(t *testing.T, out, rel string) string {
 	t.Helper()
@@ -149,8 +161,8 @@ func TestCoverageGateParsing(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d, want 0:\n%s", code, out)
 	}
-	if !strings.Contains(out, "internal/a") || !strings.Contains(out, "100.0%") {
-		t.Errorf("internal/a should be 10 statements at 100%%:\n%s", out)
+	if row := rowOf(t, out, "internal/a"); len(row) < 3 || row[1] != "10" || row[2] != "100.0%" {
+		t.Errorf("internal/a row = %q, want 10 statements at 100.0%%:\n%s", row, out)
 	}
 	for _, l := range strings.Split(out, "\n") {
 		if f := strings.Fields(l); len(f) > 0 && strings.HasPrefix(f[0], "mode") {

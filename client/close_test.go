@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"slices"
@@ -540,7 +541,15 @@ func TestF040OwnCloseErrorReported(t *testing.T) {
 // the free slots), names the max it sent in the error, and gives back the
 // excess in Nacks no larger than the broker accepts.
 func TestConsumeOversizeBeyondMaxFetch(t *testing.T) {
-	const maxFetch, sent = 1000, 2500
+	// 1200 is above the max but within the 1500 free slots: before the fix
+	// it was accepted; 2500 is above both.
+	for _, sent := range []int{1200, 2500} {
+		t.Run(fmt.Sprint(sent), func(t *testing.T) { consumeOversize(t, sent) })
+	}
+}
+
+func consumeOversize(t *testing.T, sent int) {
+	const maxFetch = 1000
 	type summary struct {
 		fetchMax uint32
 		acks     int
@@ -549,7 +558,7 @@ func TestConsumeOversizeBeyondMaxFetch(t *testing.T) {
 	got := make(chan summary, 1)
 	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
 		var s summary
-		defer func() { got <- s }()
+		defer func() { got <- s; drain(conn) }()
 		req := readRequest(t, conn)
 		s.fetchMax = req.GetFetch().GetMax()
 		ds := make([]*goiv1.Delivery, sent)
@@ -576,12 +585,11 @@ func TestConsumeOversizeBeyondMaxFetch(t *testing.T) {
 				return
 			}
 		}
-		drain(conn)
 	})
 	c := dial(t, f.url)
 	err := c.Consume(testCtx(t), "t", "g", func(context.Context, Delivery) error { return nil },
 		ConsumeOptions{Concurrency: 1500, Wait: time.Second})
-	if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "returned 2500 deliveries for max 1000") {
+	if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), fmt.Sprintf("returned %d deliveries for max 1000", sent)) {
 		t.Fatalf("Consume = %v, want ErrProtocol naming max 1000", err)
 	}
 	var s summary
