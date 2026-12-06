@@ -465,3 +465,72 @@ func TestShutdownAbandonedFetchUnanswered(t *testing.T) {
 		t.Errorf("Close took %s waiting for an answer that never comes", d)
 	}
 }
+
+// closeErrStream is a client stream over net.Pipe whose Close always
+// fails, and runs onClose first.
+type closeErrStream struct {
+	net.Conn
+	onClose func()
+}
+
+func (s *closeErrStream) CloseWrite() error { return nil }
+
+func (s *closeErrStream) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	_ = s.Conn.Close()
+	return errors.New("close_notify failed")
+}
+
+// F-040 (AC-4), deterministic: when the reader closed the connection
+// after the server left, that close's error is not Close's; and the
+// reader fails pending calls before it closes the connection.
+func TestF040CloseErrorOwnershipAndOrder(t *testing.T) {
+	cs, ss := net.Pipe()
+	s := &closeErrStream{Conn: cs}
+	c := newClient(s, &goiv1.Welcome{IdleTimeoutMs: 60000})
+	failedFirst := make(chan bool, 1)
+	s.onClose = func() {
+		var failed bool
+		c.locked(func() { failed = c.pending == nil })
+		select {
+		case failedFirst <- failed:
+		default:
+		}
+	}
+	res := make(chan error, 1)
+	go func() {
+		_, err := c.ListTopics(context.Background())
+		res <- err
+	}()
+	if f := readRequest(t, ss); f.GetListTopics() == nil {
+		t.Fatalf("request = %v", f)
+	}
+	_ = ss.Close() // the server leaves with the call pending
+	select {
+	case <-c.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("connection didn't end")
+	}
+	if err := <-res; !errors.Is(err, ErrUnavailable) {
+		t.Errorf("pending call = %v, want unavailable", err)
+	}
+	if !<-failedFirst {
+		t.Error("the reader closed the connection before failing the pending call")
+	}
+	if err := c.Close(); err != nil {
+		t.Errorf("Close = %v, want nil (the reader's close error isn't Close's)", err)
+	}
+}
+
+// F-040: Close's own close error is still reported.
+func TestF040OwnCloseErrorReported(t *testing.T) {
+	cs, ss := net.Pipe()
+	defer ss.Close()
+	go drain(ss)
+	c := newClient(&closeErrStream{Conn: cs}, &goiv1.Welcome{IdleTimeoutMs: 60000})
+	if err := c.Close(); err == nil || !strings.Contains(err.Error(), "close_notify failed") {
+		t.Errorf("Close = %v, want its own close error", err)
+	}
+}
