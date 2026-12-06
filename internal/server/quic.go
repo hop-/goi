@@ -177,9 +177,9 @@ func (l *QUICListener) serveQUICConn(ctx context.Context, qc *quic.Conn) {
 	serveConn(ctx, l.log, TransportQUIC, l.handler, &quicConn{Stream: st, conn: qc})
 }
 
-// closeLinger bounds how long closing a QUIC connection waits for the
-// peer to close first, so the last frames written (an Error, a GoAway)
-// are delivered before CONNECTION_CLOSE discards unsent stream data.
+// closeLinger bounds how long closing a connection waits for the peer to
+// close first, so the last frames written (an Error, a GoAway) are
+// delivered before CONNECTION_CLOSE (QUIC) or an RST (TCP) discards them.
 const closeLinger = time.Second
 
 // quicConn is a QUIC stream as a Conn; closing it closes the whole QUIC

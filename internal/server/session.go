@@ -262,7 +262,14 @@ func (s *session) run(ctx context.Context) {
 	// bounds the wait; the listener's ctx cancels them after that), then
 	// the writer sends what is queued and exits. Every write is bounded
 	// by a deadline, so this can't hang on a peer that doesn't read.
+	ended := false // set when run returns without a panic
 	defer func() {
+		if !ended {
+			// A panic skipped the end handling below: cancel requests and
+			// polls first, so a long poll doesn't hold the teardown.
+			cancelPolls()
+			cancelReqs()
+		}
 		s.reqs.Wait()
 		close(s.writerStop)
 		<-writerDone
@@ -295,6 +302,7 @@ func (s *session) run(ctx context.Context) {
 		}
 		cancelReqs()
 	}
+	ended = true
 }
 
 // drain starts a graceful stop of the session: the read loop ends and

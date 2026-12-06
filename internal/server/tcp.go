@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -134,14 +135,68 @@ func (l *TCPListener) Serve(ctx context.Context) error {
 			return fmt.Errorf("%s listener: accept: %w", transport, err)
 		}
 		backoff = 0
-		conn := Conn(c)
-		if !l.conns.add(conn) {
-			_ = conn.Close() // shutting down
+		// The listener tracks the raw connection, so its hard close on
+		// shutdown doesn't linger; the handler gets the lingering one.
+		if !l.conns.add(c) {
+			_ = c.Close() // shutting down
 			continue
 		}
 		go func() {
-			defer l.conns.remove(conn)
-			serveConn(ctx, l.log, transport, l.handler, conn)
+			defer l.conns.remove(c)
+			serveConn(ctx, l.log, transport, l.handler, &tcpConn{Conn: c})
 		}()
 	}
+}
+
+// closeWriter is a connection whose sending side can be shut down alone:
+// *net.TCPConn (FIN) and *tls.Conn (close_notify).
+type closeWriter interface {
+	CloseWrite() error
+}
+
+// tcpConn is a TCP or TLS connection as a Conn whose Close lingers: it
+// shuts down the sending side, then reads and discards what the peer still
+// sends for up to closeLinger before closing, as net/http's
+// closeWriteAndWait does. Closing with unread bytes in the receive buffer
+// makes the kernel send RST, which can discard the last frames written (an
+// Error, a GoAway) before the client reads them.
+type tcpConn struct {
+	net.Conn
+	once sync.Once
+	err  error
+}
+
+// Close lingers once; later calls return the first call's error.
+func (c *tcpConn) Close() error {
+	c.once.Do(func() { c.err = closeWriteAndLinger(c.Conn) })
+	return c.err
+}
+
+// closeWriteAndLinger half-closes conn, discards its input until the peer
+// closes, an error, or closeLinger passes, then closes it. A connection
+// that can't half-close (a TLS connection whose handshake never finished)
+// is closed at once. Every step is bounded by the linger deadline, so a
+// peer that neither reads nor closes can't hold it longer.
+func closeWriteAndLinger(conn net.Conn) error {
+	cw, ok := conn.(closeWriter)
+	if ok {
+		deadline := time.Now().Add(closeLinger)
+		// Deadline errors mean the connection is already broken; the
+		// CloseWrite or Close below reports that.
+		_ = conn.SetWriteDeadline(deadline)
+		if err := cw.CloseWrite(); err == nil {
+			if tc, isTLS := conn.(*tls.Conn); isTLS {
+				// tls.Conn.CloseWrite sends close_notify only; send the
+				// TCP FIN too, so the peer sees EOF either way.
+				if raw, isTCP := tc.NetConn().(closeWriter); isTCP {
+					_ = raw.CloseWrite()
+				}
+			}
+			_ = conn.SetReadDeadline(deadline)
+			// Ends at EOF, at the deadline, or when a hard close (the
+			// listener shutting down) closes the connection.
+			_, _ = io.Copy(io.Discard, conn)
+		}
+	}
+	return conn.Close()
 }
