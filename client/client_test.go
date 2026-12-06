@@ -1052,13 +1052,6 @@ func TestWelcomeDefaults(t *testing.T) {
 	}
 }
 
-// The client's ALPN matches the server's.
-func TestALPN(t *testing.T) {
-	if alpn != server.ALPN {
-		t.Errorf("client ALPN %q, server %q", alpn, server.ALPN)
-	}
-}
-
 // The writer ends when its connection fails mid-write: outstanding calls
 // fail with ErrUnavailable rather than hanging.
 func TestWriteFailure(t *testing.T) {

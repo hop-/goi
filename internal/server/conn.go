@@ -23,9 +23,6 @@ const (
 	TransportQUIC = "quic"
 )
 
-// ALPN is the QUIC application protocol of goi's wire protocol v1.
-const ALPN = "goi/1"
-
 // Conn is one client connection: a single bidirectional byte stream (a TCP
 // connection, or the one QUIC stream of a QUIC connection).
 type Conn interface {
@@ -41,27 +38,9 @@ type ConnHandler interface {
 	Handle(ctx context.Context, conn Conn)
 }
 
-// DrainHandler is the placeholder handler until the wire protocol exists:
-// it reads and discards everything until EOF, an error, or IdleTimeout
-// without data (0 = no timeout).
-type DrainHandler struct {
-	IdleTimeout time.Duration
-}
-
-// Handle implements ConnHandler.
-func (h DrainHandler) Handle(ctx context.Context, conn Conn) {
-	buf := make([]byte, 4096)
-	for ctx.Err() == nil {
-		if h.IdleTimeout > 0 {
-			if err := conn.SetReadDeadline(time.Now().Add(h.IdleTimeout)); err != nil {
-				return
-			}
-		}
-		if _, err := conn.Read(buf); err != nil {
-			return
-		}
-	}
-}
+// errAlreadyListening is Listen's error on a listener that is already
+// bound; binding again would leak the first socket.
+var errAlreadyListening = errors.New("already listening")
 
 // connSet tracks the open connections of a listener, so shutdown can close
 // them, and waits for their goroutines.
@@ -152,6 +131,15 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-t.C:
 		return true
+	}
+}
+
+// logCloseError logs a listener close error from Serve's teardown at
+// DEBUG; net.ErrClosed (already closed by ctx or the caller) is expected
+// and not logged.
+func logCloseError(log *slog.Logger, transport string, err error) {
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Debug("closing the listener failed", "transport", transport, "error", err)
 	}
 }
 

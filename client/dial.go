@@ -13,16 +13,13 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/hop-/goi/internal/wire"
 	"github.com/quic-go/quic-go"
 )
 
 // DefaultPort is the port of a URL that names none: goi's QUIC and TCP
 // port.
 const DefaultPort = 4554
-
-// alpn is the QUIC application protocol of wire protocol v1; it matches
-// the server's (internal/server.ALPN).
-const alpn = "goi/1"
 
 // quicKeepAlive keeps a quiet QUIC connection's packets flowing, whatever
 // idle timeout the two sides negotiate; the wire-level Ping keeps the
@@ -164,7 +161,7 @@ func dialStream(ctx context.Context, t target, o *options) (stream, error) {
 		if err != nil {
 			return nil, err
 		}
-		tc.NextProtos = []string{alpn}
+		tc.NextProtos = []string{wire.ALPN}
 		qc, err := quic.DialAddr(ctx, t.addr, tc, &quic.Config{
 			HandshakeIdleTimeout: 10 * time.Second,
 			KeepAlivePeriod:      quicKeepAlive,

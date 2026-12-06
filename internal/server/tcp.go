@@ -44,12 +44,16 @@ func (l *TCPListener) Transport() string {
 	return TransportTCP
 }
 
-// Listen binds the address. It fails after Close.
+// Listen binds the address. It fails after Close, and when the listener
+// is already bound.
 func (l *TCPListener) Listen(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
 		return fmt.Errorf("%s listener: %w", l.Transport(), net.ErrClosed)
+	}
+	if l.ln != nil {
+		return fmt.Errorf("%s listener: %w", l.Transport(), errAlreadyListening)
 	}
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", l.addr)
@@ -78,7 +82,14 @@ func (l *TCPListener) listener() net.Listener {
 	return l.ln
 }
 
-// Close closes the bound listener; a later Listen fails. It is safe to
+func (l *TCPListener) isClosed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
+// Close closes the bound listener and ends Serve cleanly; a later Listen
+// fails. It is safe to
 // call more than once, before Listen, and after Serve.
 func (l *TCPListener) Close() error {
 	l.mu.Lock()
@@ -93,9 +104,10 @@ func (l *TCPListener) Close() error {
 	return l.ln.Close()
 }
 
-// Serve accepts connections until ctx ends, then closes the listener and
-// every open connection and waits for their handlers. It returns nil after
-// a cancelled ctx and an error if accepting fails for another reason.
+// Serve accepts connections until ctx ends or Close is called, then closes
+// the listener and every open connection and waits for their handlers. It
+// returns nil after a cancelled ctx or Close, and an error if accepting
+// fails for another reason.
 func (l *TCPListener) Serve(ctx context.Context) error {
 	ln := l.listener()
 	if ln == nil {
@@ -110,9 +122,10 @@ func (l *TCPListener) Serve(ctx context.Context) error {
 	defer func() {
 		cancel()
 		l.conns.closeAll()
-		// The listener may already be closed (by ctx or the caller); a
-		// close error here has no one to report to.
-		_ = l.Close()
+		// The listener may already be closed (by ctx or the caller), so
+		// net.ErrClosed is expected; anything else is only worth a DEBUG
+		// line, as Serve is already returning.
+		logCloseError(l.log, l.Transport(), l.Close())
 		l.conns.wg.Wait()
 	}()
 
@@ -121,7 +134,7 @@ func (l *TCPListener) Serve(ctx context.Context) error {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || (l.isClosed() && errors.Is(err, net.ErrClosed)) {
 				return nil
 			}
 			if isTemporary(err) {

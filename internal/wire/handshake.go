@@ -18,6 +18,10 @@ var SupportedProtocolVersions = []int{int(goiv1.ProtocolVersion_PROTOCOL_VERSION
 // supported one.
 const ProtocolVersion = uint32(goiv1.ProtocolVersion_PROTOCOL_VERSION_1)
 
+// ALPN is the TLS application protocol of wire protocol v1, which QUIC
+// connections must negotiate. Server and client share it from here.
+const ALPN = "goi/1"
+
 // HandshakeTimeout bounds the handshake: Hello must arrive, and Welcome or
 // Error answer it, within it (R-28).
 const HandshakeTimeout = 10 * time.Second

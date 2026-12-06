@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hop-/goi/internal/wire"
 	"github.com/quic-go/quic-go"
 )
 
@@ -17,7 +18,7 @@ import (
 // stream.
 const handshakeTimeout = 10 * time.Second
 
-// QUICListener serves goi connections over QUIC (ALPN goi/1). Each QUIC
+// QUICListener serves goi connections over QUIC (ALPN wire.ALPN). Each QUIC
 // connection carries one bidirectional stream, which the handler gets as
 // its Conn. Call Listen, then Serve; Close releases a bound listener that
 // is never served.
@@ -37,7 +38,7 @@ type QUICListener struct {
 }
 
 // NewQUICListener returns a listener for addr ("host:port", UDP). tlsConf
-// must hold a certificate; its NextProtos are replaced with ALPN. A
+// must hold a certificate; its NextProtos are replaced with wire.ALPN. A
 // positive idleTimeout becomes QUIC's idle timeout. log nil means
 // slog.Default().
 func NewQUICListener(addr string, tlsConf *tls.Config, idleTimeout time.Duration, h ConnHandler, log *slog.Logger) *QUICListener {
@@ -45,7 +46,7 @@ func NewQUICListener(addr string, tlsConf *tls.Config, idleTimeout time.Duration
 		log = slog.Default()
 	}
 	tc := tlsConf.Clone()
-	tc.NextProtos = []string{ALPN}
+	tc.NextProtos = []string{wire.ALPN}
 	tc.MinVersion = tls.VersionTLS13
 	qc := &quic.Config{HandshakeIdleTimeout: handshakeTimeout}
 	if idleTimeout > 0 {
@@ -57,7 +58,8 @@ func NewQUICListener(addr string, tlsConf *tls.Config, idleTimeout time.Duration
 // Transport returns "quic".
 func (l *QUICListener) Transport() string { return TransportQUIC }
 
-// Listen binds the UDP address. It fails after Close. The listener owns
+// Listen binds the UDP address. It fails after Close, and when the
+// listener is already bound. The listener owns
 // the UDP socket and the QUIC transport, so Close releases the port
 // before it returns.
 func (l *QUICListener) Listen(ctx context.Context) error {
@@ -65,6 +67,9 @@ func (l *QUICListener) Listen(ctx context.Context) error {
 	defer l.mu.Unlock()
 	if l.closed {
 		return fmt.Errorf("quic listener: %w", net.ErrClosed)
+	}
+	if l.ln != nil {
+		return fmt.Errorf("quic listener: %w", errAlreadyListening)
 	}
 	var lc net.ListenConfig
 	pc, err := lc.ListenPacket(ctx, "udp", l.addr)
@@ -96,9 +101,16 @@ func (l *QUICListener) listener() *quic.Listener {
 	return l.ln
 }
 
+func (l *QUICListener) isClosed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
 // Close closes the listener, the QUIC transport (ending any connection
 // still open without a CONNECTION_CLOSE) and the UDP socket; a later Listen
-// fails. It is safe to call more than once, before Listen, and after Serve.
+// fails, and Serve returns nil. It is safe to call more than once, before
+// Listen, and after Serve.
 func (l *QUICListener) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -112,9 +124,10 @@ func (l *QUICListener) Close() error {
 	return errors.Join(l.ln.Close(), l.tr.Close(), l.udp.Close())
 }
 
-// Serve accepts connections until ctx ends, then closes the listener and
-// every open connection and waits for their handlers. It returns nil after
-// a cancelled ctx and an error if accepting fails for another reason.
+// Serve accepts connections until ctx ends or Close is called, then closes
+// the listener and every open connection and waits for their handlers. It
+// returns nil after a cancelled ctx or Close, and an error if accepting
+// fails for another reason.
 func (l *QUICListener) Serve(ctx context.Context) error {
 	ln := l.listener()
 	if ln == nil {
@@ -128,8 +141,8 @@ func (l *QUICListener) Serve(ctx context.Context) error {
 		cancel()
 		l.conns.closeAll()
 		// The listener may already be closed by the caller; a close error
-		// here has no one to report to.
-		_ = l.Close()
+		// here is only worth a DEBUG line, as Serve is already returning.
+		logCloseError(l.log, TransportQUIC, l.Close())
 		l.conns.wg.Wait()
 	}()
 
@@ -137,7 +150,7 @@ func (l *QUICListener) Serve(ctx context.Context) error {
 	for {
 		qc, err := ln.Accept(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || (l.isClosed() && isQUICClosed(err)) {
 				return nil
 			}
 			if isTemporary(err) {
@@ -204,6 +217,12 @@ func (c *quicConn) Close() error {
 	case <-t.C:
 	}
 	return errors.Join(err, c.conn.CloseWithError(0, ""))
+}
+
+// isQUICClosed reports whether an accept error means the listener (or its
+// transport or socket) was closed.
+func isQUICClosed(err error) bool {
+	return errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) // net.ErrClosed covers quic.ErrTransportClosed
 }
 
 // quicCloser closes a tracked QUIC connection on shutdown.

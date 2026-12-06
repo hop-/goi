@@ -10,7 +10,7 @@ big picture and [BROKER.md](BROKER.md) for what requests do. User-facing summary
 
 | Transport | Listener | Notes |
 | --- | --- | --- |
-| QUIC (UDP) | `NewQUICListener(addr, tlsConf, idleTimeout, h, log)` (`quic.go`) | ALPN `goi/1` (`server.ALPN`); one bidirectional stream per connection carries every frame; always TLS — without `TLS_CERT`/`TLS_KEY` the app uses `SelfSignedCert` (`cert.go`) |
+| QUIC (UDP) | `NewQUICListener(addr, tlsConf, idleTimeout, h, log)` (`quic.go`) | ALPN `goi/1` (`wire.ALPN`); one bidirectional stream per connection carries every frame; always TLS — without `TLS_CERT`/`TLS_KEY` the app uses `SelfSignedCert` (`cert.go`) |
 | TCP | `NewTCPListener(addr, tlsConf, h, log)` (`tcp.go`) | TLS when a config is given, plaintext otherwise; `Transport()` is `tls` or `tcp` |
 
 Both bind in `Listen(ctx)`, accept in `Serve(ctx)` with backoff on temporary errors

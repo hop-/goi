@@ -16,8 +16,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hop-/goi/internal/wire"
 	"github.com/quic-go/quic-go"
 )
+
+// drainHandler is the listener tests' handler: it reads and discards
+// everything until EOF, an error, or ctx ending.
+type drainHandler struct{}
+
+func (drainHandler) Handle(ctx context.Context, conn Conn) {
+	buf := make([]byte, 4096)
+	for ctx.Err() == nil {
+		if _, err := conn.Read(buf); err != nil {
+			return
+		}
+	}
+}
 
 // syncBuffer is a goroutine-safe log sink.
 type syncBuffer struct {
@@ -136,7 +150,7 @@ func dialQUIC(t *testing.T, addr string, pool *x509.CertPool) quicClient {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := quic.DialAddr(ctx, addr, &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{ALPN}}, nil)
+	conn, err := quic.DialAddr(ctx, addr, &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{wire.ALPN}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,8 +277,8 @@ func TestPanicIsolated(t *testing.T) {
 
 func TestServeBeforeListen(t *testing.T) {
 	for _, l := range []listener{
-		NewTCPListener("127.0.0.1:0", nil, DrainHandler{}, nil),
-		NewQUICListener("127.0.0.1:0", &tls.Config{}, 0, DrainHandler{}, nil),
+		NewTCPListener("127.0.0.1:0", nil, drainHandler{}, nil),
+		NewQUICListener("127.0.0.1:0", &tls.Config{}, 0, drainHandler{}, nil),
 	} {
 		if err := l.Serve(context.Background()); err == nil {
 			t.Errorf("%s: Serve before Listen: no error", l.Transport())
@@ -281,7 +295,7 @@ func TestBindFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer busy.Close()
-	l := NewTCPListener(busy.Addr().String(), nil, DrainHandler{}, nil)
+	l := NewTCPListener(busy.Addr().String(), nil, drainHandler{}, nil)
 	if err := l.Listen(context.Background()); err == nil {
 		t.Error("TCP bind on a busy port: no error")
 	}
@@ -292,7 +306,7 @@ func TestBindFailure(t *testing.T) {
 	}
 	defer pc.Close()
 	cert, _ := testCert(t)
-	q := NewQUICListener(pc.LocalAddr().String(), &tls.Config{Certificates: []tls.Certificate{cert}}, 0, DrainHandler{}, nil)
+	q := NewQUICListener(pc.LocalAddr().String(), &tls.Config{Certificates: []tls.Certificate{cert}}, 0, drainHandler{}, nil)
 	if err := q.Listen(context.Background()); err == nil {
 		q.Close()
 		t.Error("QUIC bind on a busy port: no error")
@@ -304,7 +318,7 @@ func TestBindFailure(t *testing.T) {
 func TestListenerClosedUnderServe(t *testing.T) {
 	for _, tc := range transports() {
 		t.Run(tc.name, func(t *testing.T) {
-			l, _ := tc.make(t, DrainHandler{}, nil)
+			l, _ := tc.make(t, drainHandler{}, nil)
 			if err := l.Listen(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -329,77 +343,17 @@ func TestListenerClosedUnderServe(t *testing.T) {
 	}
 }
 
-func TestDrainHandlerIdleTimeout(t *testing.T) {
-	l := NewTCPListener("127.0.0.1:0", nil, DrainHandler{IdleTimeout: 50 * time.Millisecond}, nil)
-	serve(t, l)
-	c, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if _, err := c.Write([]byte("data")); err != nil {
-		t.Fatal(err)
-	}
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	start := time.Now()
-	if _, err := c.Read(make([]byte, 1)); err == nil {
-		t.Fatal("idle connection not closed")
-	}
-	if d := time.Since(start); d >= 5*time.Second {
-		t.Errorf("idle close took %v", d)
-	}
-}
-
-// TestDrainHandlerCtxDone: a cancelled context ends the handler.
-func TestDrainHandlerCtxDone(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	server, client := net.Pipe()
-	defer client.Close()
-	done := make(chan struct{})
-	go func() {
-		DrainHandler{}.Handle(ctx, server)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("handler ignored a cancelled context")
-	}
-}
-
-// deadlineErrConn fails SetReadDeadline.
-type deadlineErrConn struct{ net.Conn }
-
-func (deadlineErrConn) SetReadDeadline(time.Time) error { return errors.New("no deadlines") }
-
-func TestDrainHandlerDeadlineError(t *testing.T) {
-	server, client := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-	done := make(chan struct{})
-	go func() {
-		DrainHandler{IdleTimeout: time.Second}.Handle(context.Background(), deadlineErrConn{server})
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("handler kept running after SetReadDeadline failed")
-	}
-}
-
 // TestQUICNoStream: a QUIC client that never opens a stream is closed
 // after the handshake timeout; here the server shuts down first and must
 // still return.
 func TestQUICNoStream(t *testing.T) {
 	cert, pool := testCert(t)
 	log, _ := testLogger()
-	l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, time.Minute, DrainHandler{}, log)
+	l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, time.Minute, drainHandler{}, log)
 	stop := serve(t, l)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := quic.DialAddr(ctx, l.Addr().String(), &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{ALPN}}, nil)
+	conn, err := quic.DialAddr(ctx, l.Addr().String(), &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{wire.ALPN}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +371,7 @@ func TestQUICNoStream(t *testing.T) {
 
 func TestQUICWrongALPN(t *testing.T) {
 	cert, pool := testCert(t)
-	l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, 0, DrainHandler{}, nil)
+	l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, 0, drainHandler{}, nil)
 	serve(t, l)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -527,8 +481,8 @@ func TestSelfSignedHosts(t *testing.T) {
 func TestListenAfterClose(t *testing.T) {
 	cert, _ := testCert(t)
 	for _, l := range []listener{
-		NewTCPListener("127.0.0.1:0", nil, DrainHandler{}, nil),
-		NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, 0, DrainHandler{}, nil),
+		NewTCPListener("127.0.0.1:0", nil, drainHandler{}, nil),
+		NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, 0, drainHandler{}, nil),
 	} {
 		if err := l.Close(); err != nil {
 			t.Fatal(err)
@@ -546,7 +500,7 @@ func TestListenAfterClose(t *testing.T) {
 // free again (R-36 relies on this for the bind-failure path).
 func TestQUICPortReleasedOnShutdown(t *testing.T) {
 	cert, _ := testCert(t)
-	l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, 0, DrainHandler{}, nil)
+	l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, 0, drainHandler{}, nil)
 	stop := serve(t, l)
 	addr := l.Addr().String()
 	if err := stop(); err != nil {
