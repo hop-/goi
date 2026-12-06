@@ -106,7 +106,8 @@ func parseURL(raw string) (target, error) {
 	return target{scheme: u.Scheme, addr: net.JoinHostPort(host, port), host: host}, nil
 }
 
-// tlsConfig builds the client TLS configuration from the options.
+// tls builds the client TLS configuration from the options. Its errors
+// are configuration errors (ErrInvalidArgument).
 func (o *options) tls(host string) (*tls.Config, error) {
 	var c *tls.Config
 	if o.tlsConfig != nil {
@@ -120,11 +121,11 @@ func (o *options) tls(host string) (*tls.Config, error) {
 	if o.caFile != "" {
 		pem, err := os.ReadFile(o.caFile)
 		if err != nil {
-			return nil, fmt.Errorf("dial: reading the CA file: %w", err)
+			return nil, fmt.Errorf("%w: reading the CA file: %w", ErrInvalidArgument, err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("dial: %w: CA file %s holds no PEM certificate", ErrInvalidArgument, o.caFile)
+			return nil, fmt.Errorf("%w: CA file %s holds no PEM certificate", ErrInvalidArgument, o.caFile)
 		}
 		c.RootCAs = pool
 	}
@@ -134,9 +135,10 @@ func (o *options) tls(host string) (*tls.Config, error) {
 	return c, nil
 }
 
-// dialStream opens the connection for t. There is no fallback between
+// dialStream opens the connection for t, with tc the TLS configuration of
+// tls:// and quic:// (nil for tcp://). There is no fallback between
 // transports: a quic:// server that doesn't answer is an error.
-func dialStream(ctx context.Context, t target, o *options) (stream, error) {
+func dialStream(ctx context.Context, t target, tc *tls.Config) (stream, error) {
 	switch t.scheme {
 	case "tcp":
 		var d net.Dialer
@@ -146,10 +148,6 @@ func dialStream(ctx context.Context, t target, o *options) (stream, error) {
 		}
 		return c.(*net.TCPConn), nil
 	case "tls":
-		tc, err := o.tls(t.host)
-		if err != nil {
-			return nil, err
-		}
 		d := tls.Dialer{Config: tc}
 		c, err := d.DialContext(ctx, "tcp", t.addr)
 		if err != nil {
@@ -157,10 +155,6 @@ func dialStream(ctx context.Context, t target, o *options) (stream, error) {
 		}
 		return c.(*tls.Conn), nil
 	default: // quic
-		tc, err := o.tls(t.host)
-		if err != nil {
-			return nil, err
-		}
 		tc.NextProtos = []string{wire.ALPN}
 		qc, err := quic.DialAddr(ctx, t.addr, tc, &quic.Config{
 			HandshakeIdleTimeout: 10 * time.Second,

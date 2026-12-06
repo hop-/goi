@@ -25,6 +25,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -114,12 +115,20 @@ func Dial(ctx context.Context, rawURL string, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := dialStream(ctx, t, &o)
+	// The TLS configuration is built first: a bad CA file is a
+	// configuration error, not an unavailable server (F-041).
+	var tc *tls.Config
+	if t.scheme != "tcp" {
+		if tc, err = o.tls(t.host); err != nil {
+			return nil, fmt.Errorf("dial %s: %w", rawURL, err)
+		}
+	}
+	s, err := dialStream(ctx, t, tc)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w: %w", rawURL, ErrUnavailable, err)
 	}
 	// The handshake has its own 10 s bound; ctx ending closes the stream
-	// to cut it short.
+	// to cut it short. That close's error adds nothing to ctx's.
 	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
 	w, err := wire.ClientHandshake(s, &goiv1.Hello{
 		ProtocolVersion: o.protocolVersion,
@@ -129,7 +138,7 @@ func Dial(ctx context.Context, rawURL string, opts ...Option) (*Client, error) {
 		Compressions:    []string{wire.CompressionNone},
 	}, wire.MaxFrameBytes(defaultMaxMessageBytes))
 	if !stop() {
-		return nil, errors.Join(ctx.Err(), s.Close())
+		return nil, fmt.Errorf("dial %s: %w", rawURL, ctx.Err())
 	}
 	if err != nil {
 		var we *wire.Error

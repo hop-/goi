@@ -45,7 +45,9 @@ const maxFetch = 1000
 // error nacks it after opts.NackDelay. It returns nil when ctx ends,
 // after the running handlers have returned and their deliveries are
 // settled, or the first fetch error otherwise (a closed client, a lost
-// connection, an unknown topic …). A delivery whose ack or nack fails
+// connection, an unknown topic …), or an error matching ErrProtocol when
+// the server returns more deliveries than asked for (the excess is nacked
+// at once). A delivery whose ack or nack fails
 // (ErrNotPending after its deadline passed, say) is left to the server's
 // redelivery.
 func (c *Client) Consume(ctx context.Context, topic, group string, handler Handler, opts ConsumeOptions) error {
@@ -89,6 +91,12 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 			}
 			return fmt.Errorf("consume %s/%s: %w", topic, group, err)
 		}
+		var excess []Delivery
+		if len(ds) > free {
+			// A server that returns more than asked for breaks R-21; the
+			// extra deliveries have no slot, so they are given back.
+			ds, excess = ds[:free], ds[free:]
+		}
 		for i := len(ds); i < free; i++ {
 			<-slots // fewer deliveries than slots
 		}
@@ -98,7 +106,25 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 				c.handle(ctx, handler, d, opts.NackDelay)
 			})
 		}
+		if excess != nil {
+			c.giveBack(ctx, topic, group, excess)
+			return fmt.Errorf("consume %s/%s: %w: the server returned %d deliveries for max %d", topic, group, ErrProtocol, free+len(excess), free)
+		}
 	}
+}
+
+// giveBack nacks deliveries Consume can't run, without delay, so they are
+// redelivered at once. It runs even when ctx has ended.
+func (c *Client) giveBack(ctx context.Context, topic, group string, ds []Delivery) {
+	items := make([]AckItem, len(ds))
+	for i, d := range ds {
+		items[i] = AckItem{Offset: d.Offset, DeliveryCount: d.DeliveryCount}
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	// A failure leaves them to the server's redelivery after their ack
+	// wait; Consume reports the protocol error either way.
+	_, _ = c.Nack(sctx, topic, group, items, NackOptions{})
 }
 
 // handle runs the handler on d and settles d. A panicking handler counts
