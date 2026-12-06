@@ -480,7 +480,9 @@ func (c *Client) answer(id uint64, r result) bool {
 // checkDrainedLocked closes drained when Shutdown waits and nothing is
 // outstanding. c.mu must be held.
 func (c *Client) checkDrainedLocked() {
-	if c.drained == nil || len(c.pending) != 0 {
+	// Only after the half-close: until then a late release Nack may still
+	// join pending, and Shutdown must wait for its answer too (F-006).
+	if c.drained == nil || !c.halfClosed || len(c.pending) != 0 {
 		return
 	}
 	select {
@@ -510,6 +512,7 @@ func (c *Client) checkHandedOffLocked() {
 	}
 	c.halfClosed = true
 	close(c.handedOff)
+	c.checkDrainedLocked()
 }
 
 // closeConnection closes the connection once. Only the call that closed
