@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // --- topic management (admin) ---
@@ -332,7 +333,16 @@ func (b *Broker) GroupStats(ctx context.Context, topic, group string) (GroupStat
 	if err != nil {
 		return GroupStats{}, fmt.Errorf("%s: %w", op, err)
 	}
-	now := b.now()
+	return ComputeGroupStats(g, counts, b.now()), nil
+}
+
+// ComputeGroupStats derives a group's stats from its state and its
+// topic's counts at time now: every pending entry is in flight, including
+// a released first delivery whose delivery count is 0, and it is expired
+// once its deadline is not after now; lag counts the available messages
+// at or after the group's next offset. GroupStats and goi utils stats use
+// it.
+func ComputeGroupStats(g GroupState, counts TopicCounts, now time.Time) GroupStats {
 	st := GroupStats{GroupInfo: g.Info(), AckFloor: g.AckFloor(), Pending: int64(len(g.Pending))}
 	for _, p := range g.Pending {
 		if !p.Deadline.After(now) {
@@ -344,5 +354,5 @@ func (b *Broker) GroupStats(ctx context.Context, topic, group string) (GroupStat
 		earliest = counts.NextOffset
 	}
 	st.Lag = max(counts.NextOffset-max(g.NextOffset, earliest), 0)
-	return st, nil
+	return st
 }
