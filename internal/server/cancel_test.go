@@ -302,3 +302,37 @@ func TestR38CancelRequestWaitingForSlot(t *testing.T) {
 	}
 	wantErrCode(t, f, goiv1.ErrorCode_ERROR_CODE_CANCELLED)
 }
+
+// F-008 (plan 019): only a Fetch gets its own poll context; any other
+// request's poll is its request context, so nothing extra is allocated,
+// and Cancel still ends it.
+func TestTrackPollContextOnlyForFetch(t *testing.T) {
+	s := &session{}
+	pollParent, cancelPolls := context.WithCancel(context.Background())
+	defer cancelPolls()
+
+	ctx, poll, done := s.track(1, context.Background(), pollParent, false)
+	if poll != ctx {
+		t.Error("a non-Fetch request got a poll context of its own")
+	}
+	s.cancelRequest(1)
+	if !cancelRequested(ctx) || poll.Err() == nil {
+		t.Errorf("Cancel didn't end the non-Fetch request: ctx %v, poll %v", context.Cause(ctx), poll.Err())
+	}
+	done()
+
+	ctx, poll, done = s.track(2, context.Background(), pollParent, true)
+	defer done()
+	if poll == ctx {
+		t.Fatal("a Fetch got no poll context of its own")
+	}
+	cancelPolls() // the session's polls end (a drain): the fetch's wait ends, the request doesn't
+	select {
+	case <-poll.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Fetch's poll context didn't follow the session's")
+	}
+	if ctx.Err() != nil {
+		t.Errorf("ending the polls ended the request context: %v", ctx.Err())
+	}
+}

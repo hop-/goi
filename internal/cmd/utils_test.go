@@ -294,3 +294,80 @@ func TestUtilsBadFormatAndHelp(t *testing.T) {
 		t.Errorf("utils help: exit %d, %q", code, out)
 	}
 }
+
+// F-030 (plan 019): a pending entry whose delivery count is 0 (given back,
+// waiting for redelivery) still counts as pending, and as expired only when
+// its deadline passed.
+func TestUtilsStatsCountZeroPending(t *testing.T) {
+	dir := seedStore(t)
+	ctx := context.Background()
+	s, err := sqlite.Open(ctx, dir, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.UnixMilli(1_760_000_000_000)
+	if _, err := s.GetOrCreateGroup(ctx, "orders", "audit", broker.StartEarliest, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyGroupChange(ctx, broker.GroupChange{Topic: "orders", Group: "audit", NextOffset: 3,
+		Set: map[int64]broker.PendingEntry{1: {DeliveryCount: 0, Deadline: time.Now().Add(time.Hour)}, 2: {DeliveryCount: 0, Deadline: at}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, ctx, nil, "utils", "stats", "-R", dir, "--format", "json")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errOut)
+	}
+	var rep utilsStatsJSON
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, g := range rep.Topics[0].Groups {
+		if g.Name == "audit" {
+			if g.Pending != 2 || g.Expired != 1 || g.AckFloor != 0 {
+				t.Fatalf("audit = %+v, want 2 pending, 1 expired, ack floor 0", g)
+			}
+			return
+		}
+	}
+	t.Fatalf("no audit group in %+v", rep.Topics[0].Groups)
+}
+
+// F-025 (plan 019): stats opens with NoUpgrade like verify, so a file it
+// can't read as the current format is reported and its bytes stay as they
+// were. (Format 1 is the only format, so a newer-format file stands in for
+// a format stats must not touch.)
+func TestUtilsStatsLeavesOtherFormatUntouched(t *testing.T) {
+	dir := seedStore(t)
+	path := filepath.Join(dir, "goi.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", sqlite.FormatVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := run(t, context.Background(), nil, "utils", "stats", "-R", dir)
+	if code != 1 || !strings.Contains(errOut, "newer goi") {
+		t.Fatalf("exit %d, stderr %q; want 1 and the newer-format error", code, errOut)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Error("stats changed a goi.db it could not read")
+	}
+	if _, err := os.Stat(path + "-wal"); err == nil {
+		t.Error("stats left a WAL file next to a goi.db it could not read")
+	}
+}

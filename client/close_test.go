@@ -534,3 +534,76 @@ func TestF040OwnCloseErrorReported(t *testing.T) {
 		t.Errorf("Close = %v, want its own close error", err)
 	}
 }
+
+// F-019 (plan 019): with more free slots than MaxFetchMessages, Consume
+// asks for at most MaxFetchMessages, flags a result above that (not above
+// the free slots), names the max it sent in the error, and gives back the
+// excess in Nacks no larger than the broker accepts.
+func TestConsumeOversizeBeyondMaxFetch(t *testing.T) {
+	const maxFetch, sent = 1000, 2500
+	type summary struct {
+		fetchMax uint32
+		acks     int
+		nacks    []int // items per Nack
+	}
+	got := make(chan summary, 1)
+	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
+		var s summary
+		defer func() { got <- s }()
+		req := readRequest(t, conn)
+		s.fetchMax = req.GetFetch().GetMax()
+		ds := make([]*goiv1.Delivery, sent)
+		for i := range ds {
+			ds[i] = &goiv1.Delivery{Topic: "t", Offset: int64(i + 1), DeliveryCount: 1}
+		}
+		writeFrame(t, conn, &goiv1.Frame{RequestId: req.GetRequestId(), Body: &goiv1.Frame_FetchResult{FetchResult: &goiv1.FetchResult{Deliveries: ds}}})
+		nacked := 0
+		for s.acks < maxFetch || nacked < sent-maxFetch {
+			r := readRequest(t, conn)
+			switch {
+			case r == nil:
+				return
+			case r.GetAck() != nil:
+				s.acks += len(r.GetAck().GetItems())
+				writeFrame(t, conn, &goiv1.Frame{RequestId: r.GetRequestId(), Body: &goiv1.Frame_AckResult{AckResult: &goiv1.AckResult{}}})
+			case r.GetNack() != nil:
+				n := len(r.GetNack().GetItems())
+				s.nacks = append(s.nacks, n)
+				nacked += n
+				writeFrame(t, conn, &goiv1.Frame{RequestId: r.GetRequestId(), Body: &goiv1.Frame_NackResult{NackResult: &goiv1.NackResult{}}})
+			case r.GetFetch() != nil:
+				t.Errorf("a second fetch before the excess was given back: %v", r)
+				return
+			}
+		}
+		drain(conn)
+	})
+	c := dial(t, f.url)
+	err := c.Consume(testCtx(t), "t", "g", func(context.Context, Delivery) error { return nil },
+		ConsumeOptions{Concurrency: 1500, Wait: time.Second})
+	if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "returned 2500 deliveries for max 1000") {
+		t.Fatalf("Consume = %v, want ErrProtocol naming max 1000", err)
+	}
+	var s summary
+	select {
+	case s = <-got:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the fake server didn't see every ack and nack")
+	}
+	if s.fetchMax != maxFetch {
+		t.Errorf("fetch max = %d, want %d", s.fetchMax, maxFetch)
+	}
+	if s.acks != maxFetch {
+		t.Errorf("acked %d deliveries, want %d (one per handler slot up to the max)", s.acks, maxFetch)
+	}
+	total := 0
+	for _, n := range s.nacks {
+		if n > maxFetch {
+			t.Errorf("a give-back Nack carried %d items, above the limit %d", n, maxFetch)
+		}
+		total += n
+	}
+	if total != sent-maxFetch {
+		t.Errorf("gave back %d deliveries in %v, want %d", total, s.nacks, sent-maxFetch)
+	}
+}

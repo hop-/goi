@@ -147,3 +147,53 @@ func TestProducerHelp(t *testing.T) {
 		t.Errorf("run(-h) = %v, want flag.ErrHelp", err)
 	}
 }
+
+// F-071: main exits 0 for -h, 2 for a flag parse error (the flag package
+// already printed it with the usage, so main doesn't print it again), and
+// 1 for any other failure, which main prints; wrapping keeps the class.
+func TestExitStatus(t *testing.T) {
+	usage := usageError{errors.New("flag provided but not defined: -bogus")}
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"nil", nil, 0},
+		{"help", flag.ErrHelp, 0},
+		{"wrapped help", fmt.Errorf("parsing: %w", flag.ErrHelp), 0},
+		{"usage", usage, 2},
+		{"wrapped usage", fmt.Errorf("x: %w", usage), 2},
+		{"other", errors.New("connecting: refused"), 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := exitStatus(tt.err); got != tt.want {
+				t.Errorf("exitStatus(%v) = %d, want %d", tt.err, got, tt.want)
+			}
+		})
+	}
+	if usage.Error() != "flag provided but not defined: -bogus" || errors.Unwrap(usage) == nil {
+		t.Errorf("usageError = %q, unwraps to %v; want the parse error's text and cause", usage, errors.Unwrap(usage))
+	}
+}
+
+// F-071: run returns a parse error as a usage error (exit 2) with the flag
+// package's text; a bad flag value or a failure after parsing exits 1.
+func TestRunErrorClasses(t *testing.T) {
+	tests := []struct {
+		args []string
+		want int
+	}{
+		{[]string{"-bogus"}, 2},
+		{[]string{"-n", "x"}, 2},
+		{[]string{"-n", "0"}, 1},
+		{[]string{"-url", "http://127.0.0.1:1"}, 1},
+	}
+	for _, tt := range tests {
+		var out bytes.Buffer
+		err := run(timeout(t), tt.args, &out)
+		if got := exitStatus(err); got != tt.want {
+			t.Errorf("run(%q) = %v, exit %d; want %d", tt.args, err, got, tt.want)
+		}
+	}
+}

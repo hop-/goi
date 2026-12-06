@@ -519,6 +519,7 @@ func TestHelpFlagExits0(t *testing.T) {
 // testShutdownHook runs at the end of a server shutdown that the context
 // (a signal) started, and not when the server fails to start; it never
 // touches signal handling (F-072's e2e test relies on that).
+// It sets a package variable: no test in this package may call t.Parallel.
 func TestShutdownHookRunsOnlyAfterStop(t *testing.T) {
 	var mu sync.Mutex
 	ran := 0

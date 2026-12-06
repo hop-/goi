@@ -106,3 +106,22 @@ func TestDropFirstAndAppendRounds(t *testing.T) {
 		t.Errorf("after purge: dead %d, messages %d", tp.dead, len(tp.messages))
 	}
 }
+
+// F-030 (plan 019): at exactly half of the backing array dead, the array
+// is kept (the copy starts only past half), whatever the capacity is.
+func TestDropFirstKeepsArrayAtExactlyHalf(t *testing.T) {
+	_, tp := newTopic(t, 10)
+	backing := tp.messages[:cap(tp.messages)]
+	total := len(backing)
+	half := total / 2
+	if half > len(tp.messages) {
+		t.Skipf("capacity %d leaves fewer than %d messages to drop", total, half)
+	}
+	tp.dropFirst(half)
+	if tp.dead != half {
+		t.Errorf("dead = %d after dropping exactly half (%d of %d), want %d (no reallocation)", tp.dead, half, total, half)
+	}
+	if len(tp.messages) > 0 && &tp.messages[0] != &backing[half] {
+		t.Error("dropping exactly half copied the remaining messages")
+	}
+}
