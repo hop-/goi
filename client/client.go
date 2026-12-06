@@ -328,16 +328,13 @@ func (c *Client) abandon(id uint64, f *goiv1.Frame, ch chan result) {
 		}
 		return
 	}
-	// The answer raced with ctx: it is in ch (or the connection failed).
-	if fetch == nil {
-		return
-	}
-	select {
-	case r := <-ch:
-		if r.err == nil {
-			c.releaseLate(lateFetch{topic: fetch.GetTopic(), group: fetch.GetGroup()}, r.f.GetFetchResult())
-		}
-	default:
+	// The answer raced with ctx. Whoever removed the request from pending
+	// (answer, or fail when the connection ended) sends exactly one result
+	// on the buffered ch, possibly just after unlocking, so this receive
+	// doesn't block for long and never misses it.
+	r := <-ch
+	if fetch != nil && r.err == nil {
+		c.releaseLate(lateFetch{topic: fetch.GetTopic(), group: fetch.GetGroup()}, r.f.GetFetchResult())
 	}
 }
 
@@ -455,7 +452,7 @@ func goAwayError(g *goiv1.GoAway) error {
 func (c *Client) readLoop() {
 	defer close(c.readerDone)
 	var cause error
-	var lastConnErr *goiv1.Error // the last request-0 Error, if any
+	var lastConnErr *goiv1.Error // a request-0 Error that was the last frame read
 	defer func() {
 		_ = c.closeConn() // the reader is the last user; a second Close is harmless
 		if lastConnErr != nil {
@@ -474,6 +471,9 @@ func (c *Client) readLoop() {
 			return
 		}
 		c.lastRead.Store(time.Now().UnixNano())
+		if f.GetRequestId() != 0 || f.GetError() == nil {
+			lastConnErr = nil // only an Error just before the end explains it
+		}
 		switch b := f.GetBody().(type) {
 		case *goiv1.Frame_Ping:
 			select {
@@ -501,8 +501,8 @@ func (c *Client) readLoop() {
 			// A connection-level error. It is ignored (R-38): an older
 			// server answers a Cancel frame it doesn't know this way and
 			// carries on. A server that can't read a frame closes the
-			// connection after the error, which then ends with it as the
-			// cause.
+			// connection right after the error; when the connection ends
+			// with no frame after it, the error is part of the cause.
 			if e := f.GetError(); e != nil {
 				lastConnErr = e
 			}
@@ -551,6 +551,16 @@ func (c *Client) writeLoop() {
 		}
 		lastWrite = time.Now()
 	}
+	// writeCancels writes the queued Cancel frames (R-38).
+	writeCancels := func() {
+		c.mu.Lock()
+		ids := c.cancelQ
+		c.cancelQ = nil
+		c.mu.Unlock()
+		for _, id := range ids {
+			write(&goiv1.Frame{Body: &goiv1.Frame_Cancel{Cancel: &goiv1.Cancel{RequestId: id}}})
+		}
+	}
 	for {
 		select {
 		case f := <-c.out:
@@ -558,13 +568,7 @@ func (c *Client) writeLoop() {
 		case f := <-c.ctrl:
 			write(f)
 		case <-c.cancelSig:
-			c.mu.Lock()
-			ids := c.cancelQ
-			c.cancelQ = nil
-			c.mu.Unlock()
-			for _, id := range ids {
-				write(&goiv1.Frame{Body: &goiv1.Frame_Cancel{Cancel: &goiv1.Cancel{RequestId: id}}})
-			}
+			writeCancels()
 		case now := <-ticker.C:
 			lastRead := time.Unix(0, c.lastRead.Load())
 			if now.Sub(lastWrite) >= period || now.Sub(lastRead) >= period {
@@ -572,6 +576,7 @@ func (c *Client) writeLoop() {
 				write(&goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: nonce}}})
 			}
 		case <-c.closeWrite:
+			writeCancels() // Cancels queued before Shutdown still go out
 			// F-028: the server finishes in-flight requests after a
 			// half-close and cuts long polls short. A failure here only
 			// means the connection is already gone.
