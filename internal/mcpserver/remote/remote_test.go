@@ -239,9 +239,10 @@ func TestBackendsAgree(t *testing.T) {
 	}
 }
 
-// R-33 over the bridge: a fetch stops at MCP_MAX_RESULT_BYTES; the one
-// delivery past the bound is given back and leads the next fetch, so no
-// message is dead-lettered unseen however small the bound.
+// R-33 over the bridge: a fetch stops at MCP_MAX_RESULT_BYTES (the wire
+// max_bytes, R-39); the message past the bound is never handed out and
+// leads the next fetch, so no message is dead-lettered unseen however
+// small the bound.
 func TestBridgeFetchBound(t *testing.T) {
 	urls := server(t, nil)
 	c := dial(t, urls["tcp"])
@@ -359,9 +360,9 @@ func fetchAll(t *testing.T, cs *mcp.ClientSession, bound int) []string {
 	return nil
 }
 
-// The earlier blocking case: with max_deliver 2 and a bound that gives a
-// delivery back on every fetch, every message is still returned and none
-// is dead-lettered.
+// The earlier blocking case (when the bridge gave a delivery back on every
+// fetch): with max_deliver 2 and a bound below most batches, every message
+// is still returned and none is dead-lettered.
 func TestBridgeRepeatedGiveBack(t *testing.T) {
 	urls := server(t, nil)
 	c := dial(t, urls["tcp"])

@@ -5,14 +5,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	goiv1 "github.com/hop-/goi/api/goi/v1"
+	"github.com/hop-/goi/client"
 	"github.com/hop-/goi/internal/config"
+	"github.com/hop-/goi/internal/wire"
 )
 
 // mcpBridge runs "goi mcp" with the given extra args, writes stdin, waits
@@ -168,4 +173,71 @@ func TestMCPBridgeDialFailure(t *testing.T) {
 	if code != 1 {
 		t.Errorf("exit %d, want 1", code)
 	}
+}
+
+// F-067, R-33, R-39: --mcp-max-result-bytes bounds a fetch through
+// "goi mcp" in one call; the message past the bound is not handed out, so
+// the next fetch gets it as attempt 1.
+func TestMCPBridgeMaxResultBytes(t *testing.T) {
+	urls, _ := clientServer(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := client.Dial(ctx, urls["tcp"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Publish(ctx, "t", client.Message{Payload: []byte("aaaa")}, client.Message{Payload: []byte("bbbb")}); err != nil {
+		t.Fatal(err)
+	}
+	in := mcpInit + `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"topic":"t","group":"g"}}}` + "\n"
+	out, errOut, err := mcpBridge(t, urls["tcp"], in, []int{2}, "--mcp-max-result-bytes", "5")
+	if err != nil {
+		t.Fatalf("goi mcp = %v; stderr %s", err, errOut)
+	}
+	fetch, _ := json.Marshal(mcpResponses(t, out)[2])
+	if strings.Count(string(fetch), `\"offset\":`) != 1 || !strings.Contains(string(fetch), `\"offset\":1`) {
+		t.Errorf("fetch response %s, want offset 1 alone", fetch)
+	}
+	gs, err := c.GroupStats(ctx, "t", "g")
+	if err != nil || gs.Pending != 1 || gs.NextOffset != 2 {
+		t.Errorf("group after the bridge's fetch: %+v %v", gs, err)
+	}
+	ds, err := c.Fetch(ctx, "t", "g", client.FetchOptions{Max: 10})
+	if err != nil || len(ds) != 1 || ds[0].Offset != 2 || ds[0].DeliveryCount != 1 {
+		t.Errorf("next fetch: %+v %v", ds, err)
+	}
+}
+
+// F-067: a server that doesn't speak protocol version 1 makes "goi mcp"
+// fail with unsupported_protocol, naming the versions it supports.
+func TestMCPBridgeUnsupportedProtocol(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := wire.ReadFrame(conn, 1<<20); err != nil {
+			return
+		}
+		_ = wire.WriteFrame(conn, &goiv1.Frame{Body: &goiv1.Frame_Error{Error: &goiv1.Error{
+			Code: goiv1.ErrorCode_ERROR_CODE_UNSUPPORTED_PROTOCOL, Message: "handshake: protocol version 1 is not supported", SupportedVersions: []uint32{2},
+		}}}, 1<<20)
+	}()
+	out, _, err := mcpBridge(t, "tcp://"+ln.Addr().String(), mcpInit, nil)
+	if !errors.Is(err, client.ErrUnsupportedProtocol) || !strings.Contains(err.Error(), "connecting to the goi server") {
+		t.Errorf("err = %v, want unsupported_protocol", err)
+	}
+	if out != "" {
+		t.Errorf("stdout %q", out)
+	}
+	<-done
 }

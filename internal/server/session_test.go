@@ -216,6 +216,22 @@ func TestAC12EveryRequestOnEveryTransport(t *testing.T) {
 			if ds := f.GetFetchResult().GetDeliveries(); len(ds) != 1 || ds[0].GetOffset() != 2 || ds[0].GetDeliveryCount() != 2 {
 				t.Fatalf("Fetch after nack = %v", f)
 			}
+			// F-033: the attempt travels over the wire; a stale
+			// delivery_count (attempt 1 of offset 2, now at attempt 2) is
+			// not_pending for Ack, Nack and Extend.
+			stale := []*goiv1.AckItem{{Offset: 2, DeliveryCount: 1}}
+			f = call(&goiv1.Frame{Body: &goiv1.Frame_Ack{Ack: &goiv1.Ack{Topic: "t", Group: "g", Items: stale}}})
+			if len(f.GetAckResult().GetAcked()) != 0 || !slices.Equal(f.GetAckResult().GetNotPending(), []int64{2}) {
+				t.Fatalf("stale Ack = %v", f)
+			}
+			f = call(&goiv1.Frame{Body: &goiv1.Frame_Nack{Nack: &goiv1.Nack{Topic: "t", Group: "g", Items: stale}}})
+			if len(f.GetNackResult().GetNacked()) != 0 || !slices.Equal(f.GetNackResult().GetNotPending(), []int64{2}) {
+				t.Fatalf("stale Nack = %v", f)
+			}
+			f = call(&goiv1.Frame{Body: &goiv1.Frame_Extend{Extend: &goiv1.Extend{Topic: "t", Group: "g", Items: stale}}})
+			if len(f.GetExtendResult().GetExtended()) != 0 || !slices.Equal(f.GetExtendResult().GetNotPending(), []int64{2}) {
+				t.Fatalf("stale Extend = %v", f)
+			}
 			f = call(&goiv1.Frame{Body: &goiv1.Frame_Nack{Nack: &goiv1.Nack{Topic: "t", Group: "g", Items: []*goiv1.AckItem{{Offset: 2, DeliveryCount: 2}}, DeadLetter: true}}})
 			if !slices.Equal(f.GetNackResult().GetNacked(), []int64{2}) {
 				t.Fatalf("Nack dead_letter = %v", f)

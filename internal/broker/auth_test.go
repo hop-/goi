@@ -80,6 +80,10 @@ func authCases() []struct {
 			_, err := b.Extend(ctx, "t", "g", broker.AnyAttempt(1))
 			return err
 		}},
+		{"ReleaseDeliveries", broker.ActionConsume, group, func(ctx context.Context, b *broker.Broker) error {
+			_, _, err := b.ReleaseDeliveries(ctx, "t", "g", []broker.AckItem{{Offset: 1, DeliveryCount: 1}})
+			return err
+		}},
 		{"Peek", broker.ActionRead, topic, func(ctx context.Context, b *broker.Broker) error {
 			_, err := b.Peek(ctx, "t", 0, 1, 0)
 			return err

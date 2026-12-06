@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -446,5 +447,46 @@ func TestHTTPListenerShutdownCancelsBase(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve didn't return")
+	}
+}
+
+// cancelledOnDrain is a backend whose waiting fetch ends with an error
+// that maps to the cancelled code without being context.Canceled, as a
+// remote server's answer to a cancelled fetch can.
+type cancelledOnDrain struct {
+	BrokerBackend
+	waiting chan struct{}
+}
+
+func (c *cancelledOnDrain) Fetch(ctx context.Context, req FetchRequest) ([]Delivery, error) {
+	if req.Wait <= 0 {
+		return c.BrokerBackend.Fetch(ctx, req)
+	}
+	close(c.waiting)
+	<-ctx.Done()
+	return nil, fmt.Errorf("fetch: %w", context.DeadlineExceeded)
+}
+
+// F-065: a fetch cut short by Drain counts as drained (an empty result)
+// whenever its error's code is cancelled.
+func TestDrainAcceptsCancelledCode(t *testing.T) {
+	be := &cancelledOnDrain{BrokerBackend: BrokerBackend{Broker: newBroker(t, nil)}, waiting: make(chan struct{})}
+	s := newServer(t, be, Options{})
+	cs := connect(t, s)
+	done := make(chan FetchOutput, 1)
+	go func() {
+		var out FetchOutput
+		callOK(t, cs, "fetch", map[string]any{"topic": "t", "group": "g", "wait_seconds": 30}, &out)
+		done <- out
+	}()
+	<-be.waiting
+	s.Drain()
+	select {
+	case out := <-done:
+		if len(out.Deliveries) != 0 {
+			t.Errorf("drained fetch: %+v", out)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("long poll not ended by Drain")
 	}
 }

@@ -77,7 +77,7 @@ on pull requests that touch it.
 
 ## Rule → test map
 
-Every rule of the v1 spec (R-1–R-37) is named by at least one test, in the
+Every rule of the v1 spec (R-1–R-37) and plan 019's R-38–R-39 is named by at least one test, in the
 test's name (`TestR11…`) or a `// R-n` comment. The list of rule IDs below
 is the repository's copy of the spec's; `test/rules` checks it against the
 tests. When the spec gains a rule, add its row here and a test that names
@@ -122,3 +122,5 @@ it.
 | R-35 | MCP self-description | `internal/mcpserver`: `TestDocsResources` |
 | R-36 | Bind failure exits 1 | `internal/app`: `TestBindFailureStopsOthers`; `internal/cmd`: `TestServerBindFailureExits1`; `internal/server`: `TestQUICPortReleasedOnShutdown` |
 | R-37 | `goi version` | `internal/cmd`: `TestGetVersion`, `TestVersionJSON` |
+| R-38 | Fetch cancellation (`Cancel` frame, attempt-restoring release, client cancel and late release) | `internal/broker`: `TestR38ReleaseDeliveries`, `TestR38ReleasePersistsOnEveryStore`; `internal/server`: `TestR38CancelWaitingFetch`, `TestR38CancelUnknownIgnored`, `TestR38CancelAfterCommitReleases`, `TestR38ReleaseFailureLogged`, `TestR38TrackReusedID`, `FuzzSession`; `client`: `TestR38FetchCancelEndToEnd`, `TestR38ConsumeStopDuringLongPoll`, `TestR38LateFetchResultReleased`, `TestR38AbandonRacesAnswer`, `TestR38RequestZeroErrorIgnored`, `TestR38CancelFlushedBeforeShutdown` |
+| R-39 | `max_bytes` on Fetch and Peek | `internal/broker`: `TestR39ByteBound`; `internal/server`: `TestR39MaxBytesOverTheWire`; `client`: `TestR39MaxBytesOptions`, `TestR39MaxBytesBoundsResults`; `internal/mcpserver/remote`: `TestBridgeOneBoundedCall`, `TestBridgeFetchBound`; `internal/cmd`: `TestMCPBridgeMaxResultBytes` |

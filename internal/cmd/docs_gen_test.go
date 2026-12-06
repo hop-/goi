@@ -63,7 +63,14 @@ func TestDocsGeneratedTopics(t *testing.T) {
 		wantTools("docs --all", out)
 		wantErrors("docs --all", out)
 	}
-	code, out, _ := run(t, context.Background(), nil, "docs", "mcp")
+	// F-067: "goi docs tools" prints exactly the rendered topic, not just
+	// the tool names.
+	code, out, _ := run(t, context.Background(), nil, "docs", docs.ToolsTopic)
+	tools, err := mcpserver.DocsTopic(docs.ToolsTopic)
+	if err != nil || code != 0 || out != tools.Content {
+		t.Errorf("docs tools: exit %d, matches DocsTopic %v (%v)", code, out == tools.Content, err)
+	}
+	code, out, _ = run(t, context.Background(), nil, "docs", "mcp")
 	want, err := mcpserver.DocsTopic("mcp")
 	if err != nil || code != 0 || out != want.Content || !strings.Contains(out, "goi mcp") {
 		t.Errorf("docs mcp: exit %d, matches topic %v", code, out == want.Content)
