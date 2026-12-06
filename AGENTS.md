@@ -22,7 +22,8 @@ AI agents use MCP (HTTP or the `goi mcp` stdio bridge), and messages live in SQL
 - **MCP**: `http://127.0.0.1:4555/mcp` (stateless streamable HTTP) or `goi mcp --url tcp://…`;
   admin tools need `MCP_ADMIN=true`
 - **Docker**: `docker build --build-arg VERSION=vX.Y.Z -t goi .`; `.github/workflows/docker.yml`
-  smoke-tests on `v*` tags (publishing disabled until a registry is chosen)
+  smoke-tests PRs and `v*` tags, and on tags publishes `hovhannespalyan/goi` to Docker Hub
+  (`DOCKERHUB.md` is the Hub overview; release steps in `dev-docs/DEVELOPMENT.md`)
 
 ## Developer Documentation
 
@@ -39,7 +40,7 @@ Read before modifying code. Start with `PROJECT.md`, then `DEVELOPMENT.md`.
 | [`dev-docs/DEVELOPMENT.md`](dev-docs/DEVELOPMENT.md) | Rules, patterns (new request, tool, setting, format change), testing, releasing, limitations |
 
 User-facing docs: [`README.md`](README.md), [`TESTING.md`](TESTING.md) (test layers, rule → test map),
-[`examples/README.md`](examples/README.md).
+[`examples/README.md`](examples/README.md), [`DOCKERHUB.md`](DOCKERHUB.md) (Docker Hub overview).
 
 ## Key Source Locations
 

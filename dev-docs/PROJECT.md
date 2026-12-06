@@ -72,7 +72,9 @@ CLI on top.
    `unsupported_protocol` error (R-28).
 2. **Requests.** Each request frame runs in its own goroutine, bounded by
    `MAX_INFLIGHT_REQUESTS` per connection (R-24); one writer goroutine sends responses in any
-   order, matched by `request_id`. Keepalive pings and `IDLE_TIMEOUT` apply (R-25).
+   order, matched by `request_id`. Keepalive pings and `IDLE_TIMEOUT` apply (R-25). A client
+   ends a running request with a `Cancel` frame (R-38); a cancelled Fetch gives back what it had
+   recorded without spending an attempt. Fetch and Peek take a byte bound (`max_bytes`, R-39).
 3. **Broker.** `internal/server/requests.go` maps each request to a `broker.Broker` method. The
    broker authorizes, validates, takes the topic's lock for group-state changes, and persists each
    change with one `Store` call before returning (R-12).
@@ -97,7 +99,8 @@ both transports share tool definitions and handlers (R-31).
   return empty, in-flight requests finish within `server.DrainTimeout` (8 s), `/healthz` answers
   503 — then listeners and connections close and the store closes. `StopTimeout` is 10 s.
 - `internal/cmd/root.go` restores default signal handling once the first signal arrives
-  (`context.AfterFunc(ctx, stop)`), so a second signal kills a slow shutdown.
+  (`context.AfterFunc(ctx, stop)`), so a second signal kills a slow shutdown
+  (`test/e2e` `TestSecondSignalEndsSlowShutdown`, with the `goi_e2e` build tag's hook).
 
 ## Key design decisions
 

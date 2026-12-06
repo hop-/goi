@@ -27,7 +27,7 @@ Every frame is a 4-byte big-endian length followed by that many bytes of
 a protobuf `goi.v1.Frame`. A length of 0 is invalid; a frame larger than
 `MAX_MESSAGE_BYTES × 4 + 64 KiB` closes the connection. Each frame has a
 `request_id` chosen by the client and a body: one request, one response,
-`Error`, `Ping`, `Pong` or `GoAway`. Responses echo their request's id and
+`Error`, `Ping`, `Pong`, `GoAway` or `Cancel`. Responses echo their request's id and
 may arrive in any order; up to `MAX_INFLIGHT_REQUESTS` (64) requests run
 at once per connection.
 
@@ -54,11 +54,11 @@ requests with `unavailable`.
 | Request | Response |
 | --- | --- |
 | `Publish{topic, messages[{headers, payload}]}` | `PublishResult{offsets}` |
-| `Fetch{topic, group, max, wait_ms, start}` | `FetchResult{deliveries}` |
+| `Fetch{topic, group, max, wait_ms, start, max_bytes}` | `FetchResult{deliveries}` |
 | `Ack{topic, group, items[{offset, delivery_count}]}` | `AckResult{acked, not_pending}` |
 | `Nack{topic, group, items, delay_ms, dead_letter}` | `NackResult{nacked, not_pending}` |
 | `Extend{topic, group, items}` | `ExtendResult{extended, not_pending}` |
-| `Peek{topic, from_offset, max}` | `PeekResult{messages}` |
+| `Peek{topic, from_offset, max, max_bytes}` | `PeekResult{messages}` |
 | `ListTopics`, `TopicStats{topic}` | `TopicList`, `TopicStatsResult` |
 | `ListGroups{topic}`, `GroupStats{topic, group}` | `GroupList`, `GroupStatsResult` |
 | `CreateTopic`, `UpdateTopic`, `DeleteTopic`, `PurgeTopic` | `TopicInfo` or `Empty` |
@@ -67,6 +67,20 @@ requests with `unavailable`.
 A `Delivery` is `{topic, offset, published_at, headers, payload,
 delivery_count, ack_deadline}`; times are Unix milliseconds. The rules
 behind each request are in `goi docs concepts`.
+
+`max_bytes` bounds a Fetch or Peek result in bytes (0 means the server's
+`MAX_FETCH_BYTES`; the smaller of the two applies); at least one message is
+always returned.
+
+## Cancel
+
+`Cancel{request_id}` (sent with frame `request_id` 0, never answered) ends
+a running request; an unknown or finished id is ignored. A cancelled
+Fetch answers `Error{cancelled}`, and any deliveries it had already
+recorded go back to the group at once without using up an attempt. Other
+requests are cancelled best effort: they may still complete. The Go
+client sends Cancel when a call's context ends, and gives back (nacks) a
+fetch result that arrives after it gave up.
 
 ## Errors
 

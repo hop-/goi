@@ -33,7 +33,7 @@ environment variables plus flags, no config files (`internal/config`). See
 | `goi client topics list\|stats\|create\|update\|delete\|purge` | `client.go` | Admin and inspection |
 | `goi client groups list\|stats\|reset\|delete` | `client.go` | `reset --to earliest\|latest\|OFFSET\|TIME` |
 | `goi client replay-dlq TOPIC [--max]` | `client.go` | Move dead letters back |
-| `goi utils stats [-R dir] [-f text\|json]` | `utils.go` | Offline counts and sizes from `goi.db` (`NoCreate`, takes the lock; hint to `goi client … stats` when a server holds it) |
+| `goi utils stats [-R dir] [-f text\|json]` | `utils.go` | Offline counts and sizes from `goi.db` (`NoCreate` and `NoUpgrade`: a previous-format file fails "needs upgrade"; takes the lock; hint to `goi client … stats` when a server holds it); figures from `broker.ComputeGroupStats` |
 | `goi utils verify [-R dir] [-f text\|json]` | `utils.go` | Offline `Store.Verify`; exit 1 on problems |
 
 `client` subcommands share persistent flags `--url` (`GOI_URL`, default `quic://127.0.0.1:4554`),

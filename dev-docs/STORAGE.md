@@ -19,7 +19,7 @@ One file, `<ROOT_DIR>/goi.db` (`FileName`), on the pure-Go driver `modernc.org/s
 | `topics.go`, `messages.go`, `groups.go`, `retention.go` | The `broker.Store` methods |
 | `verify.go` | `Store.Verify` → `VerifyReport` (backs `goi utils verify`) |
 | `compatgen/main.go` | Compatibility fixture generator |
-| `testdata/compat/` | Released-format fixtures (none yet) and their README |
+| `testdata/compat/` | Released-format fixtures (`v0.1.0/`, the first) and their README |
 
 ### Connections and pragmas
 
@@ -68,6 +68,11 @@ migration path (`TestFormatMigration`).
 
 ## Data-directory lock (R-30)
 
+`Close` stops new calls (they fail with `ErrUnavailable`), blocks until running calls return
+(calls register through `enter`), then closes both pools and releases the lock; it doesn't cancel
+running calls, so cancel their contexts first. `write`/`read` defer a rollback after `BeginTx`, so
+a panic leaves no open transaction.
+
 `Open` takes an exclusive flock on `<ROOT_DIR>/goi.lock` and holds it until `Close`; a second
 server, or `goi utils` while the server runs, gets `ErrDataDirInUse` (the CLI adds a hint to use
 `goi client topics stats`). On platforms without flock the lock is a no-op with a WARN.
@@ -77,7 +82,7 @@ server, or `goi utils` while the server runs, gets `ErrDataDirInUse` (the CLI ad
 `Store.Verify(ctx)` checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, and offset
 invariants (group `next_offset` ≤ topic `next_offset`; pending offsets < group `next_offset`;
 message offsets < topic `next_offset`), listing at most 100 problems (`Omitted` counts the rest).
-`goi utils verify` opens with `NoCreate` and `NoUpgrade`, so its format check is read-only
+`goi utils verify` (and `goi utils stats`) open with `NoCreate` and `NoUpgrade`, so the format check is read-only
 (`query_only`, deferred transaction): a previous-format file is reported as needing an upgrade and
 left untouched. It exits 1 on any problem.
 
@@ -85,9 +90,9 @@ left untouched. It exits 1 on any problem.
 
 `TestCompatFixtures` (`compat_test.go`) opens each `testdata/compat/<version>/data/goi.db` with
 the current code (through migrations), checks it reads exactly `expected.json`, takes a write and
-reopens. With no fixture it skips. `compatgen` writes a fixture using only `sqlite.Open`, `Close`
-and `broker.Store` methods, so the current generator can run inside a worktree of an older tag.
-**Every release commits its fixture** — steps in
+reopens. `compatgen` writes a fixture using only `sqlite.Open`, `Close` and `broker.Store`
+methods. `v0.1.0/` is the first fixture. **Every release commits its fixture before it is tagged**
+(the Docker workflow fails a tag without one) — steps in
 `internal/store/sqlite/testdata/compat/README.md` and [DEVELOPMENT.md](DEVELOPMENT.md#releasing).
 Never edit or regenerate an existing fixture.
 

@@ -16,7 +16,11 @@ Tests use only the standard `testing` package, temporary directories,
 `STORAGE=memory` or a temporary `ROOT_DIR`, and port 0 or free ports, so
 nothing binds goi's default ports. Time-dependent broker behaviour runs on
 the fake clock in `internal/testutil` (no sleeps for deadlines, long polls
-or retention).
+or retention). Tests wait for state rather than real time: a long poll is
+"parked" once its fake-clock timer is armed (`waitTimers` in
+`internal/broker`, `waitParked` in `internal/server` and
+`internal/mcpserver`), and the CLI server tests wait for the listeners'
+"listening" log lines.
 
 ## Test layers
 
@@ -39,9 +43,17 @@ or retention).
     server under load and checks that every acknowledged publish and ack
     survives the restart;
   - `TestSIGTERMExitsZero` sends a real SIGTERM and checks exit 0 within
-    10 s (what `docker stop` relies on).
+    10 s (what `docker stop` relies on);
+  - `TestSecondSignalEndsSlowShutdown` builds a second binary with
+    `-tags goi_e2e`, whose test-only hook (`internal/cmd/slowstop_e2e.go`)
+    blocks the shutdown after the server stopped, and checks that a second
+    SIGTERM kills the process.
 
-  There is no build tag; `-short` skips the build and these tests.
+  The package needs no build tag; `-short` skips the builds and these tests.
+- **Examples:** `examples/producer` and `examples/consumer` have smoke
+  tests (`main_test.go`) that run each program's `run` against an
+  in-process server over TCP, TLS and QUIC: publish, consume with acks and
+  a redelivery, flag and connection errors.
 - **Fuzz targets:** `FuzzFrameDecode` (`internal/wire`) and `FuzzSession`
   (`internal/server`). Their seeds and committed crashers run in every
   `go test`; CI fuzzes each for 30 s, and `nightly.yml` fuzzes every target
@@ -53,8 +65,9 @@ or retention).
   ```
 - **Compatibility fixtures:** `TestCompatFixtures` opens each
   `internal/store/sqlite/testdata/compat/<version>/` database written by a
-  release and checks it reads as recorded. It skips until the first release
-  commits a fixture (see that directory's README and dev-docs).
+  release and checks it reads as recorded. `v0.1.0/` is the first fixture;
+  every release commits its own before it is tagged (see that directory's
+  README and dev-docs).
 - **Benchmarks:** `BenchmarkPublish` and `BenchmarkFetchAck` in
   `internal/store/sqlite` (`go test -run '^$' -bench . ./internal/store/sqlite`).
   No thresholds are set.
@@ -63,7 +76,10 @@ or retention).
   `examples/*` and the `main` package are excluded.
 - **Rule map check:** `test/rules` fails when a rule below has no test
   that names it, when a test names a rule that isn't listed, or when the
-  table names a test that doesn't exist.
+  table names a test that doesn't exist. Its own self-tests
+  (`TestCheckRuleMap`, `checker_test.go`) run the checker on small fake
+  trees, one per kind of mismatch. The scan only sees that a test mentions
+  a rule; the table below is the curated map of the tests that prove it.
 
 ## CI
 
@@ -73,7 +89,7 @@ or retention).
 the coverage gate, `buf lint` with a check that `api/goi/v1` is up to date,
 and 30 s of each fuzz target. `nightly.yml` runs the long fuzzing and the
 stress loop. `docker.yml` builds and smoke-tests the image on `v*` tags and
-on pull requests that touch it.
+on pull requests that touch it, and on tags publishes it to Docker Hub.
 
 ## Rule → test map
 
@@ -95,7 +111,7 @@ it.
 | R-8 | Dead letter | `internal/broker`: `TestR11WakesOnDeadLetter`, `TestR17DLQNames`, `TestR8DeadLetterAtomic`, `TestR8DeadLetterMaxDeliver`, `TestR8NoDeadLetterWhenUnlimited`; `internal/store/sqlite`: `TestRollbackApplyGroupChange` |
 | R-9 | Group creation and start | `internal/broker`: `TestDeleteGroup`, `TestR9GroupStart` |
 | R-10 | Retention | `internal/broker`: `TestR10RetentionMaxAge`, `TestR10RetentionMaxMessages`, `TestR10RetentionSkipsAndErrors`, `TestR10RunAppliesRetentionOnInterval`, `TestR3ExpiredMessageGone` |
-| R-11 | Long poll | `internal/broker`: `TestR11CancelRacingTimeout`, `TestR11ContextCancel`, `TestR11DeleteAndPurgeWakeWaiters`, `TestR11EmptyAfterWait`, `TestR11FinalLookError`, `TestR11NoStoreCallsWhileWaiting`, `TestR11NoStorePolling`, `TestR11OtherGroupsExpiry`, `TestR11ReturnsAtOnceWhenAvailable`, `TestR11WaitZero`, `TestR11WakesOnDeadLetter`, `TestR11WakesOnDeadlineExpiry`, `TestR11WakesOnNack`, `TestR11WakesOnPublish`, `TestR11WakesOnReplay`, `TestR11WakesOnReset`, `TestR7ExtendEarlierDeadlineWakesWaiters` |
+| R-11 | Long poll | `internal/broker`: `TestR11CancelRacingTimeout`, `TestR11ContextCancel`, `TestR11TimeoutThenCancelledFinalLook`, `TestR11DeleteAndPurgeWakeWaiters`, `TestR11EmptyAfterWait`, `TestR11FinalLookError`, `TestR11NoStoreCallsWhileWaiting`, `TestR11NoStorePolling`, `TestR11OtherGroupsExpiry`, `TestR11ReturnsAtOnceWhenAvailable`, `TestR11WaitZero`, `TestR11WakesOnDeadLetter`, `TestR11WakesOnDeadlineExpiry`, `TestR11WakesOnNack`, `TestR11WakesOnPublish`, `TestR11WakesOnReplay`, `TestR11WakesOnReset`, `TestR7ExtendEarlierDeadlineWakesWaiters` |
 | R-12 | Durability | `internal/broker`: `TestR12CommittedBeforeReturn`; `internal/store/sqlite`: `TestCloseIdempotentThenUnavailable`, `TestR12CloseReopenKeepsState`, `TestRollbackAppendBatch`, `TestUncommittedWriteAbsentAfterReopen`; `test/e2e`: `TestR12KillLosesNoAcknowledgedPublish` |
 | R-13 | At-least-once delivery | `internal/broker`: `TestR13AtLeastOnce` |
 | R-14 | Purge | `internal/broker`: `TestR14Purge` |
@@ -108,7 +124,7 @@ it.
 | R-21 | Fetch bounds | `internal/broker`: `TestPeek`, `TestR21FetchBounds` |
 | R-22 | Delete topic | `internal/broker`: `TestR11DeleteAndPurgeWakeWaiters`, `TestR22DeleteTopicKeepsDLQ` |
 | R-23 | Framing | `internal/server`: `TestR27BadFramesCloseOnlyThatConnection`; `internal/wire`: `FuzzFrameDecode`, `TestR23MaxFrameBytes`, `TestR23OversizedLengthDoesNotAllocate`, `TestR23ReadFrameRejects`, `TestWriteFrame` |
-| R-24 | Multiplexing | `client`: `TestConcurrentUseAndKeepalive`, `TestOutOfOrderResponses`; `internal/server`: `TestR24ConcurrentRequests`, `TestR24InflightLimitStopsReading`, `TestR24OutOfOrderResponses`; `internal/wire`: `TestWriteFrame` |
+| R-24 | Multiplexing (one request may wait beyond `MAX_INFLIGHT_REQUESTS` while Ping and Cancel are still read; a second over-limit request stops the reader) | `client`: `TestConcurrentUseAndKeepalive`, `TestOutOfOrderResponses`; `internal/server`: `TestR24ConcurrentRequests`, `TestR24InflightLimitStopsReading`, `TestR24OutOfOrderResponses`, `TestR24SecondWaitingRequestStopsReading`; `internal/wire`: `TestWriteFrame` |
 | R-25 | Keepalive and idle timeout | `client`: `TestConcurrentUseAndKeepalive`, `TestPingPong`; `internal/server`: `TestR25ClientNeverReads`, `TestR25IdleTimeout`, `TestR25PingPong` |
 | R-26 | Shutdown (GoAway) | `client`: `TestGoAway`; `internal/app`: `TestTwoPhaseShutdown`, `TestWireProtocolEndToEnd`; `internal/mcpserver`: `TestDrainEndsLongPoll`; `internal/server`: `TestR26ShutdownDeadline`, `TestR26ShutdownGoAway`; `internal/wire`: `TestGoAwayFrame` |
 | R-27 | Robustness | `internal/server`: `FuzzSession`, `TestPanicIsolated`, `TestR27BadFramesCloseOnlyThatConnection`, `TestR27NonRequestFrames`, `TestR27RequestPanicIsolated`; `internal/wire`: `FuzzFrameDecode`, `TestR27DeepNestingRejected`, `TestUnknownBodyCase` |
@@ -122,5 +138,5 @@ it.
 | R-35 | MCP self-description | `internal/mcpserver`: `TestDocsResources` |
 | R-36 | Bind failure exits 1 | `internal/app`: `TestBindFailureStopsOthers`; `internal/cmd`: `TestServerBindFailureExits1`; `internal/server`: `TestQUICPortReleasedOnShutdown` |
 | R-37 | `goi version` | `internal/cmd`: `TestGetVersion`, `TestVersionJSON` |
-| R-38 | Fetch cancellation (`Cancel` frame, attempt-restoring release, client cancel and late release) | `internal/broker`: `TestR38ReleaseDeliveries`, `TestR38ReleasePersistsOnEveryStore`; `internal/server`: `TestR38CancelWaitingFetch`, `TestR38CancelUnknownIgnored`, `TestR38CancelAfterCommitReleases`, `TestR38ReleaseFailureLogged`, `TestR38TrackReusedID`, `FuzzSession`; `client`: `TestR38FetchCancelEndToEnd`, `TestR38ConsumeStopDuringLongPoll`, `TestR38LateFetchResultReleased`, `TestR38AbandonRacesAnswer`, `TestR38RequestZeroErrorIgnored`, `TestR38CancelFlushedBeforeShutdown` |
+| R-38 | Fetch cancellation (`Cancel` frame, attempt-restoring release, client cancel and late release) | `internal/broker`: `TestR38ReleaseDeliveries`, `TestR38ReleasePersistsOnEveryStore`; `internal/server`: `TestR38CancelWaitingFetch`, `TestR38CancelUnknownIgnored`, `TestR38CancelAfterCommitReleases`, `TestR38ReleaseFailureLogged`, `TestR38TrackReusedID`, `TestR38CancelRequestWaitingForSlot`, `FuzzSession`; `client`: `TestR38FetchCancelEndToEnd`, `TestR38ConsumeStopDuringLongPoll`, `TestR38LateFetchResultReleased`, `TestR38AbandonRacesAnswer`, `TestR38RequestZeroErrorIgnored`, `TestR38CancelFlushedBeforeShutdown` |
 | R-39 | `max_bytes` on Fetch and Peek | `internal/broker`: `TestR39ByteBound`; `internal/server`: `TestR39MaxBytesOverTheWire`; `client`: `TestR39MaxBytesOptions`, `TestR39MaxBytesBoundsResults`; `internal/mcpserver/remote`: `TestBridgeOneBoundedCall`, `TestBridgeFetchBound`; `internal/cmd`: `TestMCPBridgeMaxResultBytes` |
