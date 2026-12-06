@@ -76,8 +76,9 @@ invariants (every group's next offset is at most its topic's, and every
 pending offset is below its group's next offset).
 
 It prints one line per problem and a summary line, or the report as JSON
-with --format json, and exits 1 when it found a problem, 0 otherwise. Like
-the server, it upgrades a database of the previous storage format.`,
+with --format json, and exits 1 when it found a problem, 0 otherwise. It
+never changes the file: a database of the previous storage format, which
+the server would upgrade, is reported as needing an upgrade (exit 1).`,
 		Example: `  goi utils verify
   goi utils verify -R /var/lib/goi --format json`,
 		Args: cobra.NoArgs,
@@ -95,9 +96,11 @@ the server, it upgrades a database of the previous storage format.`,
 
 // openOffline opens the store in dir for a utils command: never creating
 // it, with notices on stderr, and with the lock hint on ErrDataDirInUse.
-func openOffline(ctx context.Context, stderr io.Writer, dir string) (*sqlite.Store, error) {
+// With noUpgrade, a previous-format file fails with sqlite.ErrNeedsUpgrade
+// and the format check only reads it.
+func openOffline(ctx context.Context, stderr io.Writer, dir string, noUpgrade bool) (*sqlite.Store, error) {
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	s, err := sqlite.Open(ctx, dir, sqlite.Options{Logger: log, NoCreate: true})
+	s, err := sqlite.Open(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: noUpgrade})
 	if errors.Is(err, sqlite.ErrDataDirInUse) {
 		return nil, fmt.Errorf(`%w (hint: a goi server is running on this data directory; inspect it with "goi client topics stats TOPIC", see "goi client --help")`, err)
 	}
@@ -141,7 +144,7 @@ type utilsStatsJSON struct {
 
 // utilsStats prints the figures of every topic and group in dir.
 func utilsStats(ctx context.Context, stdout, stderr io.Writer, dir, format string) (err error) {
-	s, err := openOffline(ctx, stderr, dir)
+	s, err := openOffline(ctx, stderr, dir, false)
 	if err != nil {
 		return fmt.Errorf("stats: %w", err)
 	}
@@ -237,9 +240,9 @@ var errVerifyProblems = errors.New("verify found problems")
 // problem, not an error.
 func utilsVerify(ctx context.Context, stdout, stderr io.Writer, dir, format string) (err error) {
 	var rep sqlite.VerifyReport
-	s, err := openOffline(ctx, stderr, dir)
+	s, err := openOffline(ctx, stderr, dir, true)
 	switch {
-	case errors.Is(err, sqlite.ErrIncompatibleStore):
+	case errors.Is(err, sqlite.ErrIncompatibleStore), errors.Is(err, sqlite.ErrNeedsUpgrade):
 		rep = sqlite.VerifyReport{Path: filepath.Join(dir, sqlite.FileName), FormatVersion: sqlite.FormatVersion, Problems: []string{err.Error()}}
 	case err != nil:
 		return fmt.Errorf("verify: %w", err)

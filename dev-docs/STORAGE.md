@@ -60,7 +60,7 @@ a foreign file must stay untouched), in one write transaction:
 | --- | --- |
 | New or empty | Schema created; `application_id` = `0x676f6921` ("goi!"), `user_version` = `FormatVersion` (or `ErrNoDatabase` with `NoCreate`) |
 | `user_version` = `FormatVersion` | Opens |
-| One behind, with a registered migration | Migration runs in the transaction, `user_version` set last |
+| One behind, with a registered migration | Migration runs in the transaction, `user_version` set last (or `ErrNeedsUpgrade`, file unchanged, with `NoUpgrade`) |
 | Newer, too old, other `application_id`, not SQLite | `ErrIncompatibleStore` with a message naming the versions |
 
 `migrations` is empty (format 1 is the first). Tests raise `currentFormat` to exercise the
@@ -77,7 +77,9 @@ server, or `goi utils` while the server runs, gets `ErrDataDirInUse` (the CLI ad
 `Store.Verify(ctx)` checks `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, and offset
 invariants (group `next_offset` ≤ topic `next_offset`; pending offsets < group `next_offset`;
 message offsets < topic `next_offset`), listing at most 100 problems (`Omitted` counts the rest).
-`goi utils verify` exits 1 on any problem.
+`goi utils verify` opens with `NoCreate` and `NoUpgrade`, so its format check is read-only
+(`query_only`, deferred transaction): a previous-format file is reported as needing an upgrade and
+left untouched. It exits 1 on any problem.
 
 ## Compatibility fixtures
 

@@ -55,6 +55,11 @@ type Options struct {
 	// NoCreate makes Open fail with ErrNoDatabase, creating nothing, when
 	// the directory has no goi database (the offline utils commands).
 	NoCreate bool
+	// NoUpgrade makes Open fail with ErrNeedsUpgrade, changing nothing,
+	// for a file of the previous storage format instead of upgrading it.
+	// With NoCreate too, the format check only reads the file
+	// (goi utils verify).
+	NoUpgrade bool
 }
 
 // Store is a broker.Store backed by SQLite. It is safe for concurrent use.
@@ -100,8 +105,8 @@ func dsn(path string, readOnly bool) string {
 // takes the data-directory lock dir/goi.lock (ErrDataDirInUse while
 // another process or Store holds it, R-30), then checks the file's format
 // (R-29): a new or empty file is created, the current format opens, the
-// previous one is migrated, and anything else fails with
-// ErrIncompatibleStore. The lock is held until Close.
+// previous one is migrated (or, with Options.NoUpgrade, fails with
+// ErrNeedsUpgrade), and anything else fails with ErrIncompatibleStore. The lock is held until Close.
 func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -135,7 +140,7 @@ func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 	if lock.unsupported {
 		opts.Logger.Warn("data-directory locking is not supported on "+runtime.GOOS+"; never run two goi processes on one data directory", "dir", dir)
 	}
-	if err := checkFormat(ctx, path, opts.NoCreate, opts.Logger); err != nil {
+	if err := checkFormat(ctx, path, opts.NoCreate, opts.NoUpgrade, opts.Logger); err != nil {
 		return nil, err
 	}
 	s := &Store{path: path, log: opts.Logger, lock: lock}

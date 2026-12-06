@@ -24,6 +24,11 @@ const ApplicationID int32 = 0x676f6921
 // not a goi database, written by a newer goi, or too old to upgrade (R-29).
 var ErrIncompatibleStore = errors.New("incompatible goi database")
 
+// ErrNeedsUpgrade is returned by Open with Options.NoUpgrade for a file of
+// the previous storage format that a normal Open would upgrade; the file
+// is left as it is.
+var ErrNeedsUpgrade = errors.New("goi database needs upgrade")
+
 // ErrNoDatabase is returned by Open with Options.NoCreate when the data
 // directory holds no goi database yet.
 var ErrNoDatabase = errors.New("no goi database")
@@ -53,15 +58,21 @@ func findMigration(from int) (migration, bool) {
 
 // probeDSN is the connection string of the format check: the pragmas of
 // spec §5.2 except journal_mode, which is persistent and must not change a
-// file that turns out not to be goi's.
-func probeDSN(path string) string {
+// file that turns out not to be goi's. A readOnly probe is query_only and
+// begins a deferred transaction; the other begins an immediate one, as it
+// may create or upgrade the file.
+func probeDSN(path string, readOnly bool) string {
 	q := url.Values{}
 	for _, p := range pragmas {
 		if p != "journal_mode(WAL)" {
 			q.Add("_pragma", p)
 		}
 	}
-	q.Set("_txlock", "immediate")
+	if readOnly {
+		q.Add("_pragma", "query_only(1)")
+	} else {
+		q.Set("_txlock", "immediate")
+	}
 	return path + "?" + q.Encode()
 }
 
@@ -70,9 +81,11 @@ func probeDSN(path string) string {
 // and the version marks, the current version opens, the previous version
 // with a registered migration is upgraded, anything else is
 // ErrIncompatibleStore. With noCreate, a new or empty file is
-// ErrNoDatabase instead.
-func checkFormat(ctx context.Context, path string, noCreate bool, log *slog.Logger) (err error) {
-	db, err := sql.Open("sqlite", probeDSN(path))
+// ErrNoDatabase instead; with noUpgrade, a file a migration would upgrade
+// is ErrNeedsUpgrade. With both, the check is read-only and never changes
+// the file.
+func checkFormat(ctx context.Context, path string, noCreate, noUpgrade bool, log *slog.Logger) (err error) {
+	db, err := sql.Open("sqlite", probeDSN(path, noCreate && noUpgrade))
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", path, err)
 	}
@@ -122,6 +135,10 @@ func checkFormat(ctx context.Context, path string, noCreate bool, log *slog.Logg
 		if !ok || version != currentFormat-1 {
 			return fmt.Errorf("%w: %s has storage format %d, which this goi (format %d) cannot upgrade; use the goi release that wrote it, or move the file away",
 				ErrIncompatibleStore, path, version, currentFormat)
+		}
+		if noUpgrade {
+			return fmt.Errorf("%w: %s has storage format %d; this goi upgrades it to format %d when the server opens it",
+				ErrNeedsUpgrade, path, version, currentFormat)
 		}
 		if err := m.migrate(ctx, tx); err != nil {
 			return fmt.Errorf("upgrading %s from storage format %d to %d: %w", path, version, currentFormat, err)

@@ -49,6 +49,32 @@ func moveCursors(ctx context.Context, tx *sql.Tx, t topicRow) error {
 	return nil
 }
 
+// capMessages deletes t's oldest messages beyond its newest maxMessages.
+// Every stored offset is unique and in [earliest, nextOffset), so t holds
+// at most nextOffset - earliest messages: a topic within its cap by that
+// bound costs one primary-key lookup, and only a topic that may be over it
+// runs the query that finds the cut.
+func capMessages(ctx context.Context, tx *sql.Tx, t topicRow, maxMessages int64) (deleted, dropped int64, err error) {
+	first, err := earliest(ctx, tx, t)
+	if err != nil {
+		return 0, 0, err
+	}
+	if t.nextOffset-first <= maxMessages {
+		return 0, 0, nil
+	}
+	// The newest message beyond the cap; it and everything older go.
+	var cut int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT "offset" FROM messages WHERE topic_id = ? ORDER BY "offset" DESC LIMIT 1 OFFSET ?`, t.id, maxMessages).Scan(&cut)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, 0, nil
+	case err != nil:
+		return 0, 0, dbErr("applying retention to "+t.info.Name, err)
+	}
+	return dropMessages(ctx, tx, t, `"offset" <= ?`, cut)
+}
+
 // ApplyRetention implements broker.Store: the age limit, then the count
 // cap, then the cursor moves, in one transaction.
 func (s *Store) ApplyRetention(ctx context.Context, topic string, olderThan time.Time, maxMessages int64) (broker.RetentionResult, error) {
@@ -67,22 +93,12 @@ func (s *Store) ApplyRetention(ctx context.Context, topic string, olderThan time
 			r.DroppedPending += p
 		}
 		if maxMessages > 0 {
-			// The newest message beyond the cap; it and everything older go.
-			var cut int64
-			err := tx.QueryRowContext(ctx,
-				`SELECT "offset" FROM messages WHERE topic_id = ? ORDER BY "offset" DESC LIMIT 1 OFFSET ?`, t.id, maxMessages).Scan(&cut)
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-			case err != nil:
-				return dbErr("applying retention to "+topic, err)
-			default:
-				d, p, err := dropMessages(ctx, tx, t, `"offset" <= ?`, cut)
-				if err != nil {
-					return err
-				}
-				r.DeletedMessages += d
-				r.DroppedPending += p
+			d, p, err := capMessages(ctx, tx, t, maxMessages)
+			if err != nil {
+				return err
 			}
+			r.DeletedMessages += d
+			r.DroppedPending += p
 		}
 		if r.DeletedMessages == 0 {
 			return nil
