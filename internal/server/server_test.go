@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -313,8 +314,8 @@ func TestBindFailure(t *testing.T) {
 	}
 }
 
-// TestListenerClosedUnderServe: a listener closed while serving (not by
-// ctx) ends Serve with an error instead of spinning.
+// TestListenerClosedUnderServe: Close while serving (instead of cancelling
+// ctx) ends Serve cleanly, with nil, instead of spinning (F-011).
 func TestListenerClosedUnderServe(t *testing.T) {
 	for _, tc := range transports() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -333,13 +334,135 @@ func TestListenerClosedUnderServe(t *testing.T) {
 			}
 			select {
 			case err := <-res:
-				if err == nil {
-					t.Error("Serve returned nil after an unexpected close")
+				if err != nil {
+					t.Errorf("Serve after Close = %v, want nil", err)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("Serve didn't return after the listener closed")
 			}
 		})
+	}
+}
+
+// TestListenTwice: a second Listen fails with "already listening" and
+// leaves the first socket bound and serving (F-010).
+func TestListenTwice(t *testing.T) {
+	for _, tc := range transports() {
+		t.Run(tc.name, func(t *testing.T) {
+			l, dial := tc.make(t, echoHandler{}, nil)
+			stop := serve(t, l)
+			addr := l.Addr().String()
+			err := l.Listen(context.Background())
+			if !errors.Is(err, errAlreadyListening) {
+				t.Fatalf("second Listen = %v, want %v", err, errAlreadyListening)
+			}
+			if !strings.Contains(err.Error(), "already listening") {
+				t.Errorf("error %q lacks \"already listening\"", err)
+			}
+			if got := l.Addr().String(); got != addr {
+				t.Errorf("Addr after second Listen = %s, want %s", got, addr)
+			}
+			c := dial(t, addr)
+			defer c.Close()
+			roundTrip(t, c, "still served")
+			if err := stop(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// failingCloseListener is a net.Listener whose Close fails with err.
+type failingCloseListener struct {
+	net.Listener
+	err error
+}
+
+func (f failingCloseListener) Close() error {
+	_ = f.Listener.Close()
+	return f.err
+}
+
+// TestServeLogsCloseErrorsAtDebug: a listener close error in Serve's
+// teardown other than net.ErrClosed is logged at DEBUG (F-012); the
+// expected net.ErrClosed is not.
+func TestServeLogsCloseErrorsAtDebug(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantLog bool
+	}{
+		{"unexpected", errors.New("disk on fire"), true},
+		{"already closed", fmt.Errorf("close: %w", net.ErrClosed), false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, logs := testLogger()
+			l := NewTCPListener("127.0.0.1:0", nil, drainHandler{}, log)
+			if err := l.Listen(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			l.mu.Lock()
+			l.ln = failingCloseListener{Listener: l.ln, err: tc.err}
+			l.mu.Unlock()
+			ctx, cancel := context.WithCancel(context.Background())
+			res := make(chan error, 1)
+			go func() { res <- l.Serve(ctx) }()
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+			if err := <-res; err != nil {
+				t.Fatalf("Serve = %v", err)
+			}
+			out := logs.String()
+			logged := strings.Contains(out, "closing the listener failed")
+			if logged != tc.wantLog {
+				t.Fatalf("close error logged = %v, want %v:\n%s", logged, tc.wantLog, out)
+			}
+			if tc.wantLog && (!strings.Contains(out, "level=DEBUG") || !strings.Contains(out, "disk on fire")) {
+				t.Errorf("log is not a DEBUG line with the error:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestLogCloseError covers the filter directly, including a joined error
+// as QUICListener.Close returns.
+func TestLogCloseError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantLog bool
+	}{
+		{"nil", nil, false},
+		{"ErrClosed", net.ErrClosed, false},
+		{"wrapped ErrClosed", fmt.Errorf("x: %w", net.ErrClosed), false},
+		{"other", errors.New("boom"), true},
+		{"joined other", errors.Join(errors.New("boom"), nil), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, logs := testLogger()
+			logCloseError(log, TransportQUIC, tc.err)
+			out := logs.String()
+			if got := out != ""; got != tc.wantLog {
+				t.Fatalf("logged = %v, want %v: %s", got, tc.wantLog, out)
+			}
+			if tc.wantLog && (!strings.Contains(out, "level=DEBUG") || !strings.Contains(out, "transport=quic")) {
+				t.Errorf("log line = %s", out)
+			}
+		})
+	}
+}
+
+// TestALPNConstant: the shared wire.ALPN is goi/1, and the QUIC listener
+// offers exactly it (F-043).
+func TestALPNConstant(t *testing.T) {
+	if wire.ALPN != "goi/1" {
+		t.Fatalf("wire.ALPN = %q", wire.ALPN)
+	}
+	cert, _ := testCert(t)
+	l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h3"}}, 0, drainHandler{}, nil)
+	if got := l.tls.NextProtos; len(got) != 1 || got[0] != wire.ALPN {
+		t.Errorf("QUIC NextProtos = %v, want [%s]", got, wire.ALPN)
 	}
 }
 

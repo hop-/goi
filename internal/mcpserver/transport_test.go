@@ -398,3 +398,53 @@ func (b *syncBuf) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// F-063: the MCP HTTP server closes idle keep-alive connections and has no
+// WriteTimeout, which would cut streamed long polls.
+func TestHTTPListenerTimeouts(t *testing.T) {
+	s := newServer(t, BrokerBackend{Broker: newBroker(t, nil)}, Options{})
+	l := NewHTTPListener("127.0.0.1:0", nil, s, HTTPOptions{}, nil)
+	if l.http.IdleTimeout != 2*time.Minute {
+		t.Errorf("IdleTimeout = %v, want 2m", l.http.IdleTimeout)
+	}
+	if l.http.ReadHeaderTimeout != readHeaderTimeout {
+		t.Errorf("ReadHeaderTimeout = %v", l.http.ReadHeaderTimeout)
+	}
+	if l.http.WriteTimeout != 0 {
+		t.Errorf("WriteTimeout = %v, want none", l.http.WriteTimeout)
+	}
+}
+
+// F-064: a Shutdown that finishes in time still cancels the base context
+// every request derives from.
+func TestHTTPListenerShutdownCancelsBase(t *testing.T) {
+	s := newServer(t, BrokerBackend{Broker: newBroker(t, nil)}, Options{})
+	l := NewHTTPListener("127.0.0.1:0", nil, s, HTTPOptions{}, slog.New(slog.DiscardHandler))
+	base := l.http.BaseContext(nil)
+	if err := l.Listen(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() { res <- l.Serve(context.Background()) }()
+	cs := httpSession(t, "http://"+l.Addr().String()+"/mcp", nil)
+	callOK(t, cs, "list_topics", map[string]any{}, nil)
+	if base.Err() != nil {
+		t.Fatalf("base context ended before Shutdown: %v", base.Err())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := l.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown = %v", err)
+	}
+	if !errors.Is(base.Err(), context.Canceled) {
+		t.Errorf("base context after a clean Shutdown: %v, want canceled", base.Err())
+	}
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Errorf("Serve = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve didn't return")
+	}
+}

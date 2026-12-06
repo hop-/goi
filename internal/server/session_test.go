@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -829,5 +830,67 @@ func TestSessionDefaults(t *testing.T) {
 	h := &SessionHandler{}
 	if h.maxMessageBytes() != 1<<20 || h.idleTimeout() != 60*time.Second || h.maxInflight() != 64 || h.logger() == nil {
 		t.Errorf("defaults = %d %v %d", h.maxMessageBytes(), h.idleTimeout(), h.maxInflight())
+	}
+}
+
+// panicConn panics in Read once armed and data has arrived, standing in
+// for a bug in the session read loop.
+type panicConn struct {
+	net.Conn
+	armed atomic.Bool
+}
+
+func (c *panicConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.armed.Load() {
+		panic("read loop bug")
+	}
+	return n, err
+}
+
+// F-030, AC-4: when the read loop panics, the teardown cancels requests
+// and long polls before waiting for them, so the recovered panic doesn't
+// wait out a long poll.
+func TestReadLoopPanicCancelsLongPoll(t *testing.T) {
+	b := newBroker(t)
+	if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(b)
+	serverEnd, clientEnd := net.Pipe()
+	defer clientEnd.Close()
+	pc := &panicConn{Conn: serverEnd}
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		h.Handle(context.Background(), pc)
+	}()
+	w, err := wire.ClientHandshake(clientEnd, &goiv1.Hello{ClientName: "test"}, clientMaxFrame)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	c := startClient(clientEnd, w)
+	c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 30000}}})
+	time.Sleep(100 * time.Millisecond) // the fetch is waiting now
+	pc.armed.Store(true)
+	begin := time.Now()
+	// The server panics mid-frame, so the rest of this write may fail.
+	_ = wire.WriteFrame(clientEnd, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 1}}}, clientMaxFrame)
+	select {
+	case r := <-done:
+		if r == nil {
+			t.Fatal("Handle returned without the panic")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("session teardown waited on the long poll after a read loop panic")
+	}
+	if d := time.Since(begin); d > 2*time.Second {
+		t.Errorf("teardown took %v", d)
+	}
+	// The connection is closed and the session unregistered, so Shutdown
+	// has nothing to wait for.
+	c.closed(t)
+	if err := h.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown after the panic = %v", err)
 	}
 }
