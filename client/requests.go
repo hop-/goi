@@ -111,9 +111,11 @@ func (d Delivery) Extend(ctx context.Context) error {
 
 // Fetch delivers up to opts.Max messages of topic to group, creating the
 // group on first use. With opts.Wait it waits that long for a first
-// message. If ctx ends while waiting, Fetch returns ctx's error and any
-// deliveries the server sends later are dropped; they are delivered again
-// after the topic's ack wait.
+// message. If ctx ends while waiting, Fetch returns ctx's error and
+// tells the server, which ends the wait and gives back anything it had
+// already handed out without using up an attempt (R-38). Deliveries
+// already on their way are given back by the client with a Nack, which
+// does count as an attempt.
 func (c *Client) Fetch(ctx context.Context, topic, group string, opts FetchOptions) ([]Delivery, error) {
 	n, err := count("fetch", opts.Max)
 	if err != nil {
