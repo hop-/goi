@@ -28,7 +28,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/hop-/goi/internal/broker"
 
@@ -66,7 +65,14 @@ type Store struct {
 	writer  *sql.DB // one connection: serializes writes
 	readers *sql.DB // read-only connections
 
-	closed    atomic.Bool
+	// mu guards closed against the in-flight count: a call registers in
+	// inflight under mu.RLock only while closed is false, and Close sets
+	// closed under mu.Lock before it waits, so no call can start once
+	// Close has begun and Close never closes the pools or releases the
+	// lock under a running call.
+	mu        sync.RWMutex
+	closed    bool
+	inflight  sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -163,12 +169,16 @@ func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 // Path returns the database file's path.
 func (s *Store) Path() string { return s.path }
 
-// Close closes both pools, then releases the data-directory lock. Later
-// calls return the first call's result; other methods fail with
-// broker.ErrUnavailable after Close.
+// Close stops new calls, waits for the running ones, closes both pools,
+// then releases the data-directory lock. Later calls return the first
+// call's result; other methods fail with broker.ErrUnavailable once Close
+// has begun.
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
-		s.closed.Store(true)
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.inflight.Wait()
 		err := errors.Join(s.readers.Close(), s.writer.Close())
 		if err != nil {
 			err = fmt.Errorf("closing %s: %w", s.path, err)
@@ -178,26 +188,37 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
-func (s *Store) check(ctx context.Context) error {
+// enter registers a call that uses the pools; the caller must call the
+// returned done when it no longer uses them. It fails with ctx's error, or
+// with broker.ErrUnavailable once Close has begun.
+func (s *Store) enter(ctx context.Context) (done func(), err error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	if s.closed.Load() {
-		return fmt.Errorf("sqlite store: %w: closed", broker.ErrUnavailable)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, fmt.Errorf("sqlite store: %w: closed", broker.ErrUnavailable)
 	}
-	return nil
+	s.inflight.Add(1)
+	return s.inflight.Done, nil
 }
 
-// write runs fn in one write transaction and commits it; an error from fn
-// rolls everything back.
+// write runs fn in one write transaction and commits it; an error from fn,
+// or a panic in it, rolls everything back.
 func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	if err := s.check(ctx); err != nil {
+	done, err := s.enter(ctx)
+	if err != nil {
 		return err
 	}
+	defer done()
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite store: begin: %w", err)
 	}
+	// Ends the transaction if fn panics; a no-op (sql.ErrTxDone) after
+	// Commit or the Rollback below.
+	defer func() { _ = tx.Rollback() }()
 	if err := fn(tx); err != nil {
 		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
 			return errors.Join(err, fmt.Errorf("sqlite store: rollback: %w", rerr))
@@ -212,13 +233,17 @@ func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx) error) error {
 
 // read runs fn in one read-only transaction on the read pool.
 func (s *Store) read(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	if err := s.check(ctx); err != nil {
+	done, err := s.enter(ctx)
+	if err != nil {
 		return err
 	}
+	defer done()
 	tx, err := s.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("sqlite store: begin read: %w", err)
 	}
+	// Ends the transaction if fn panics; a no-op after the Rollback below.
+	defer func() { _ = tx.Rollback() }()
 	// A read transaction has nothing to commit; Rollback ends it. Its
 	// error matters only when fn succeeded.
 	err = fn(tx)
