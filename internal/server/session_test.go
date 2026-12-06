@@ -406,11 +406,40 @@ func TestR24InflightLimitStopsReading(t *testing.T) {
 	c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 300}}})
 	c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
 	c.send(t, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 9}}})
+	// F-005: the Ping behind the request waiting for a slot is still
+	// read and answered; the request itself waits for the fetch (R-24).
+	if f := c.next(t); f.GetPong().GetNonce() != 9 {
+		t.Fatalf("first answer = %v, want the pong (control frames are read while a request waits for a slot)", f)
+	}
 	if f := c.next(t); f.GetRequestId() != 1 || f.GetFetchResult() == nil {
-		t.Fatalf("first answer = %v, want the fetch (the ping must wait for a free slot)", f)
+		t.Fatalf("second answer = %v, want the fetch (the list waits for a free slot)", f)
+	}
+	if f := c.next(t); f.GetRequestId() != 2 || f.GetTopicList() == nil {
+		t.Fatalf("third answer = %v, want the topic list", f)
+	}
+}
+
+// R-24: with one request already waiting for a slot, the next request
+// waits for it to start and the reader stops reading: a Ping behind that
+// second request is answered only once a slot frees.
+func TestR24SecondWaitingRequestStopsReading(t *testing.T) {
+	b := newBroker(t)
+	if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(b)
+	h.MaxInflight = 1
+	srv := startServer(t, transports()[0], h)
+	c := srv.connect(t, nil)
+	c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 300}}})
+	c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
+	c.send(t, &goiv1.Frame{RequestId: 3, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
+	c.send(t, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 9}}})
+	if f := c.next(t); f.GetRequestId() != 1 || f.GetFetchResult() == nil {
+		t.Fatalf("first answer = %v, want the fetch (nothing behind the second waiting request is read)", f)
 	}
 	got := map[string]bool{}
-	for range 2 {
+	for range 3 {
 		got[wire.BodyName(c.next(t))] = true
 	}
 	if !got["topic_list"] || !got["pong"] {

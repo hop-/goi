@@ -242,3 +242,63 @@ func TestR39MaxBytesOverTheWire(t *testing.T) {
 		})
 	}
 }
+
+// R-38 / F-005: at MAX_INFLIGHT_REQUESTS the session still reads a Cancel
+// behind a request waiting for a slot: the cancelled long poll answers at
+// once, and the waiting request then runs. Over QUIC, TCP and TLS.
+func TestR38CancelAtInflightLimit(t *testing.T) {
+	for _, tc := range transports() {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBroker(t)
+			if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
+				t.Fatal(err)
+			}
+			h := newHandler(b)
+			h.MaxInflight = 1
+			srv := startServer(t, tc, h)
+			c := srv.connect(t, nil)
+			c.send(t, fetchFrame(1, &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 30000}))
+			c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
+			c.send(t, cancelFrame(1))
+			f := c.next(t) // within next's 10 s, far below the 30 s wait
+			if f.GetRequestId() != 1 {
+				t.Fatalf("first answer = %v, want the cancelled fetch", f)
+			}
+			wantErrCode(t, f, goiv1.ErrorCode_ERROR_CODE_CANCELLED)
+			if f := c.next(t); f.GetRequestId() != 2 || f.GetTopicList() == nil {
+				t.Fatalf("second answer = %v, want the topic list", f)
+			}
+		})
+	}
+}
+
+// R-38 / F-005: a request cancelled while it waits for a slot is answered
+// cancelled at once, without running, while the long poll holding the
+// slot goes on.
+func TestR38CancelRequestWaitingForSlot(t *testing.T) {
+	b := newBroker(t)
+	if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(b)
+	h.MaxInflight = 1
+	srv := startServer(t, transports()[0], h)
+	c := srv.connect(t, nil)
+	c.send(t, fetchFrame(1, &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 30000}))
+	c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_DeleteTopic{DeleteTopic: &goiv1.DeleteTopic{Topic: "t"}}})
+	c.send(t, cancelFrame(2))
+	f := c.next(t)
+	if f.GetRequestId() != 2 {
+		t.Fatalf("first answer = %v, want the cancelled waiting request", f)
+	}
+	wantErrCode(t, f, goiv1.ErrorCode_ERROR_CODE_CANCELLED)
+	if _, err := b.TopicStats(context.Background(), "t"); err != nil {
+		t.Errorf("the cancelled DeleteTopic ran: %v", err)
+	}
+	c.send(t, cancelFrame(1))
+	f = c.next(t)
+	if f.GetRequestId() != 1 {
+		t.Fatalf("second answer = %v, want the fetch", f)
+	}
+	wantErrCode(t, f, goiv1.ErrorCode_ERROR_CODE_CANCELLED)
+}
