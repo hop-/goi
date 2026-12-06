@@ -233,9 +233,10 @@ type spyStore struct {
 	// deleted the messages while their pending entries stayed.
 	hideMessages atomic.Bool
 
-	mu      sync.Mutex
-	fail    map[string]error
-	changes []broker.GroupChange
+	mu       sync.Mutex
+	fail     map[string]error
+	changes  []broker.GroupChange
+	byMethod map[string]int
 }
 
 func (s *spyStore) failOn(method string, err error) {
@@ -251,7 +252,24 @@ func (s *spyStore) hit(method string) error {
 	s.calls.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.byMethod == nil {
+		s.byMethod = map[string]int{}
+	}
+	s.byMethod[method]++
 	return s.fail[method]
+}
+
+// methodCalls returns how many times each Store method was called since
+// the last call, and resets the counts.
+func (s *spyStore) methodCalls() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.byMethod
+	s.byMethod = nil
+	if m == nil {
+		m = map[string]int{}
+	}
+	return m
 }
 
 func (s *spyStore) groupChanges() []broker.GroupChange {

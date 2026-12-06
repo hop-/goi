@@ -344,12 +344,12 @@ func TestFormatForeignFilesUntouched(t *testing.T) {
 	})
 }
 
-// R-29: the previous format with a registered migration is upgraded in one
-// transaction, user_version last, and logged.
-func TestFormatMigration(t *testing.T) {
+// formatOneDir returns a new data directory holding a pristine format-1
+// database with topic t, so each format test starts from its own file.
+func formatOneDir(t *testing.T) string {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	path := filepath.Join(dir, FileName)
 	s, err := Open(ctx, dir, Options{Logger: quiet}) // format 1
 	if err != nil {
 		t.Fatal(err)
@@ -360,8 +360,18 @@ func TestFormatMigration(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+// R-29: the previous format with a registered migration is upgraded in one
+// transaction, user_version last, and logged. Each subtest works on its
+// own pristine format-1 file (F-054), so they don't depend on order.
+func TestFormatMigration(t *testing.T) {
+	ctx := context.Background()
 
 	t.Run("failing migration changes nothing", func(t *testing.T) {
+		dir := formatOneDir(t)
+		path := filepath.Join(dir, FileName)
 		withFormat(t, 2, migration{from: 1, migrate: func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "CREATE TABLE half_done (x INTEGER)"); err != nil {
 				return err
@@ -384,6 +394,8 @@ func TestFormatMigration(t *testing.T) {
 	})
 
 	t.Run("migrates to the current format", func(t *testing.T) {
+		dir := formatOneDir(t)
+		path := filepath.Join(dir, FileName)
 		var sawVersion int64 = -1
 		withFormat(t, 2, migration{from: 1, migrate: func(ctx context.Context, tx *sql.Tx) error {
 			// user_version is set after the migration.
@@ -426,6 +438,8 @@ func TestFormatMigration(t *testing.T) {
 	})
 
 	t.Run("two versions behind is too old", func(t *testing.T) {
+		dir := formatOneDir(t)
+		path := filepath.Join(dir, FileName)
 		withFormat(t, 3, migration{from: 1, migrate: func(context.Context, *sql.Tx) error { return nil }})
 		exec(t, rawDB(t, path), "PRAGMA user_version = 1")
 		_, err := Open(ctx, dir, Options{Logger: quiet})
@@ -659,9 +673,9 @@ func TestVerifyFindsBrokenInvariants(t *testing.T) {
 	}
 	all := strings.Join(r.Problems, "\n")
 	for _, want := range []string{
-		`group 'g' of topic 't': next offset 9 > topic next offset 2`,
-		`pending offset 9 >= next offset 9`,
-		`topic 't': message offset 5 >= next offset 2`,
+		`group "g" of topic "t": next offset 9 > topic next offset 2`,
+		`group "g" of topic "t": pending offset 9 >= next offset 9`,
+		`topic "t": message offset 5 >= next offset 2`,
 		"foreign key: a pending row references a missing groups row",
 	} {
 		if !strings.Contains(all, want) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,11 +66,15 @@ func TestUtilsStatsText(t *testing.T) {
 		filepath.Join(dir, "goi.db") + ": storage format 1,",
 		"orders: 3 message(s), 6 bytes, offsets 1-3 (next 4), 1 group(s); max_age 1h0m0s, max_messages 10, ack_wait 30s, max_deliver 5",
 		"└─ billing: next 3, ack floor 1, pending 1 (1 expired), lag 1",
-		"quiet: 0 message(s), 0 bytes",
+		"quiet: no messages (next 1), 0 group(s); max_age",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
+	}
+	// F-050: an empty topic has no offset range to print.
+	if strings.Contains(out, "offsets 0-0") || strings.Contains(out, "quiet: 0 message(s)") {
+		t.Errorf("empty topic printed as a range:\n%s", out)
 	}
 }
 
@@ -163,6 +168,10 @@ func TestUtilsVerifyProblemsExit1(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, errOut := run(t, context.Background(), nil, "utils", "verify", "-R", dir)
+	// F-057: names are quoted with Go's %q, like goi's other messages.
+	if !strings.Contains(out, `group "billing" of topic "orders": next offset 99 > topic next offset 4`) {
+		t.Errorf("problem line not Go-quoted:\n%s", out)
+	}
 	if code != 1 || !strings.Contains(out, "next offset 99 > topic next offset 4") || !strings.Contains(out, "verify: 1 problem(s): ") ||
 		!strings.Contains(errOut, "Error: verify found problems: 1") {
 		t.Fatalf("exit %d, out %q, stderr %q", code, out, errOut)
@@ -197,10 +206,47 @@ func TestUtilsVerifyIncompatibleFile(t *testing.T) {
 	if code != 1 || !strings.Contains(out, "not a goi database") || !strings.Contains(errOut, "verify found problems: 1") {
 		t.Fatalf("exit %d, out %q, stderr %q", code, out, errOut)
 	}
+	// F-050: the format of a file that failed the format check is unknown.
+	if !strings.Contains(out, ", storage format unknown, ") {
+		t.Errorf("summary doesn't report the format as unknown:\n%s", out)
+	}
 	_, out, _ = run(t, context.Background(), nil, "utils", "verify", "-R", dir, "--format", "json")
 	var rep sqlite.VerifyReport
-	if err := json.Unmarshal([]byte(out), &rep); err != nil || rep.OK || len(rep.Problems) != 1 {
-		t.Fatalf("json report = %+v, %v", rep, err)
+	if err := json.Unmarshal([]byte(out), &rep); err != nil || rep.OK || len(rep.Problems) != 1 || rep.FormatVersion != 0 {
+		t.Fatalf("json report = %+v, %v; want one problem and format_version 0 (unknown)", rep, err)
+	}
+}
+
+// F-050, F-053: a goi file of a newer format is a problem with an unknown
+// format in the summary, and verify leaves its bytes as they were.
+func TestUtilsVerifyNewerFormatUnknownAndUntouched(t *testing.T) {
+	dir := seedStore(t)
+	path := filepath.Join(dir, "goi.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", sqlite.FormatVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run(t, context.Background(), nil, "utils", "verify", "-R", dir)
+	if code != 1 || !strings.Contains(out, "created by a newer goi") || !strings.Contains(out, "storage format unknown") ||
+		!strings.Contains(errOut, "verify found problems: 1") {
+		t.Fatalf("exit %d, out %q, stderr %q", code, out, errOut)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Error("verify changed a newer-format goi.db")
 	}
 }
 

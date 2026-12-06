@@ -118,7 +118,11 @@ func TestRollbackApplyGroupChange(t *testing.T) {
 	s, db := rollbackFixture(t)
 	// The dead letter is appended last, after the cursor move, the pending
 	// updates and removals, and the DLQ topic creation.
-	exec(t, db, `CREATE TRIGGER fail BEFORE INSERT ON messages WHEN NEW.payload = x'646c' `+boom)
+	// The trigger also checks that the cursor already moved to 4 and the
+	// DLQ topic exists, so the failure is the last step (F-058).
+	exec(t, db, `CREATE TRIGGER fail BEFORE INSERT ON messages WHEN NEW.payload = x'646c'
+		AND (SELECT next_offset FROM groups WHERE name = 'g') = 4
+		AND (SELECT count(*) FROM topics WHERE name = 't.new-dlq') = 1 `+boom)
 	before := snapshotDB(t, db)
 	err := s.ApplyGroupChange(context.Background(), broker.GroupChange{
 		Topic: "t", Group: "g", NextOffset: 4,
@@ -133,8 +137,13 @@ func TestRollbackApplyGroupChange(t *testing.T) {
 
 func TestRollbackApplyRetention(t *testing.T) {
 	s, db := rollbackFixture(t)
-	// The cursor move runs after the age cut and the count cap.
-	exec(t, db, `CREATE TRIGGER fail BEFORE UPDATE OF next_offset ON groups `+boom)
+	// The cursor move runs after the age cut and the count cap. The
+	// trigger fires only once both deleted their messages in this
+	// transaction (F-058): age drops 1–2, the cap of 1 drops 3, and g's
+	// cursor moves from 3 to 4. A fixture change that moved the failure
+	// earlier would leave the trigger silent and the call successful.
+	exec(t, db, `CREATE TRIGGER fail BEFORE UPDATE OF next_offset ON groups
+		WHEN NEW.next_offset = 4 AND (SELECT group_concat("offset") FROM messages WHERE topic_id = OLD.topic_id) = '4' `+boom)
 	before := snapshotDB(t, db)
 	_, err := s.ApplyRetention(context.Background(), "t", time.UnixMilli(5_000), 1)
 	wantInjected(t, "ApplyRetention", err)
@@ -143,8 +152,11 @@ func TestRollbackApplyRetention(t *testing.T) {
 
 func TestRollbackPurgeTopic(t *testing.T) {
 	s, db := rollbackFixture(t)
-	// Groups are reset after the pending entries and messages are deleted.
-	exec(t, db, `CREATE TRIGGER fail BEFORE UPDATE OF next_offset ON groups `+boom)
+	// Groups are reset after the pending entries and messages are deleted;
+	// the trigger checks that both are gone (F-058).
+	exec(t, db, `CREATE TRIGGER fail BEFORE UPDATE OF next_offset ON groups
+		WHEN (SELECT count(*) FROM messages WHERE topic_id = OLD.topic_id) = 0
+		AND (SELECT count(*) FROM pending WHERE group_id = OLD.id) = 0 `+boom)
 	before := snapshotDB(t, db)
 	wantInjected(t, "PurgeTopic", s.PurgeTopic(context.Background(), "t"))
 	sameDB(t, "a failed PurgeTopic", before, snapshotDB(t, db))
@@ -163,8 +175,12 @@ func TestRollbackReplayDLQ(t *testing.T) {
 	})
 	t.Run("cursor move fails after the DLQ delete", func(t *testing.T) {
 		s, db := rollbackFixture(t)
-		// Group d of t.dlq is at 3; deleting 1–3 moves it to 4 last.
-		exec(t, db, `CREATE TRIGGER fail BEFORE UPDATE OF next_offset ON groups `+boom)
+		// Group d of t.dlq is at 3; deleting 1–3 moves it to 4 last. The
+		// trigger checks the DLQ is empty and t holds the three replayed
+		// messages, so the failure is the last step (F-058).
+		exec(t, db, `CREATE TRIGGER fail BEFORE UPDATE OF next_offset ON groups
+			WHEN NEW.next_offset = 4 AND (SELECT count(*) FROM messages WHERE topic_id = OLD.topic_id) = 0
+			AND (SELECT count(*) FROM messages m JOIN topics tt ON tt.id = m.topic_id WHERE tt.name = 't') = 7 `+boom)
 		before := snapshotDB(t, db)
 		_, err := s.ReplayDLQ(ctx, "t.dlq", "t", 3, time.UnixMilli(5), rewrite)
 		wantInjected(t, "ReplayDLQ", err)
@@ -174,8 +190,10 @@ func TestRollbackReplayDLQ(t *testing.T) {
 
 func TestRollbackResetGroup(t *testing.T) {
 	s, db := rollbackFixture(t)
-	// Pending entries are cleared after the cursor moved.
-	exec(t, db, `CREATE TRIGGER fail BEFORE DELETE ON pending `+boom)
+	// Pending entries are cleared after the cursor moved to the latest
+	// offset (5); the trigger checks the move happened first (F-058).
+	exec(t, db, `CREATE TRIGGER fail BEFORE DELETE ON pending
+		WHEN (SELECT next_offset FROM groups WHERE id = OLD.group_id) = 5 `+boom)
 	before := snapshotDB(t, db)
 	_, err := s.ResetGroup(context.Background(), "t", "g", broker.ResetTarget{Kind: broker.ResetLatest}, time.UnixMilli(5))
 	wantInjected(t, "ResetGroup", err)
