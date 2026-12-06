@@ -179,6 +179,11 @@ func (c *Client) ServerVersion() string { return c.welcome.GetServerVersion() }
 // SessionID returns the session ID the server assigned.
 func (c *Client) SessionID() string { return c.welcome.GetSessionId() }
 
+// Done returns a channel that is closed when the connection has ended:
+// lost, closed by Close or Shutdown, or closed after the server's GoAway.
+// Calls then fail; a new connection needs a new Dial.
+func (c *Client) Done() <-chan struct{} { return c.readerDone }
+
 // MaxMessageBytes returns the server's MAX_MESSAGE_BYTES.
 func (c *Client) MaxMessageBytes() int64 { return c.welcome.GetMaxMessageBytes() }
 
