@@ -28,6 +28,11 @@ const MinRequestBodyBytes = 4 << 20
 // readHeaderTimeout bounds reading a request's headers (slowloris).
 const readHeaderTimeout = 10 * time.Second
 
+// idleTimeout closes a keep-alive connection with no request for this
+// long. The server sets no WriteTimeout: streamed responses (long-poll
+// fetches) can run longer than any fixed bound.
+const idleTimeout = 2 * time.Minute
+
 // RequestBodyBytes returns the body limit of /mcp requests for a server
 // with MAX_MESSAGE_BYTES maxMessageBytes: room for a full publish batch
 // (4 × MAX_MESSAGE_BYTES of payload, R-20) sent as base64 (4/3 larger) in
@@ -166,6 +171,7 @@ func NewHTTPListener(addr string, tlsConf *tls.Config, srv *Server, opts HTTPOpt
 	l.http = &http.Server{
 		Handler:           srv.HTTPHandler(opts),
 		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
 		BaseContext:       func(net.Listener) context.Context { return base },
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 	}
@@ -240,8 +246,10 @@ func (l *HTTPListener) Shutdown(ctx context.Context) error {
 	l.srv.Drain()
 	l.shutdown.Store(true)
 	err := l.http.Shutdown(ctx)
+	// Release the base context either way: after a clean Shutdown no
+	// request is left, and after a timeout this ends the ones still running.
+	l.cancel()
 	if err != nil {
-		l.cancel()
 		err = errors.Join(err, l.http.Close())
 	}
 	return err
