@@ -89,9 +89,9 @@ func (h *SessionHandler) Handle(ctx context.Context, conn Conn) {
 	}
 	defer h.unregister(s)
 	// Close here, not only in the listener, so Shutdown can wait for the
-	// close: a QUIC close lingers until the last frames (GoAway) are
-	// delivered, and the listener's hard close after Shutdown would cut
-	// that short. The listener's second Close is harmless. Deferred, so a
+	// close: a QUIC or TCP/TLS close lingers until the last frames
+	// (GoAway) are delivered, and the listener's hard close after Shutdown
+	// would cut that short. The listener's second Close is harmless. Deferred, so a
 	// recovered panic still releases a waiting Shutdown.
 	defer close(s.closed)
 	defer func() { _ = conn.Close() }()

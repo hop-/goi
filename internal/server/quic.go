@@ -59,9 +59,8 @@ func NewQUICListener(addr string, tlsConf *tls.Config, idleTimeout time.Duration
 func (l *QUICListener) Transport() string { return TransportQUIC }
 
 // Listen binds the UDP address. It fails after Close, and when the
-// listener is already bound. The listener owns
-// the UDP socket and the QUIC transport, so Close releases the port
-// before it returns.
+// listener is already bound. The listener owns the UDP socket and the
+// QUIC transport, so Close releases the port before it returns.
 func (l *QUICListener) Listen(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
