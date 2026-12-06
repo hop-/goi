@@ -44,6 +44,13 @@ const Version = "v1"
 // in flight (R-26 gives servers the same 10 s).
 const DefaultCloseTimeout = 10 * time.Second
 
+// releaseGrace bounds how long Shutdown holds its half-close for answers
+// to fetches whose callers gave up, so deliveries in them can be given
+// back (R-38, F-006). A server that read the Cancel answers within it; one
+// that ignores Cancel must not hold the half-close, which cuts long polls
+// short, until ctx ends.
+const releaseGrace = 500 * time.Millisecond
+
 // Defaults used until the server's Welcome says otherwise.
 const (
 	defaultMaxMessageBytes = 1 << 20
@@ -74,6 +81,7 @@ type Client struct {
 	sending    int           // registered requests not yet handed to the writer (or given up)
 	handedOff  chan struct{} // closed during Shutdown once nothing more is to be sent (checkHandedOffLocked)
 	halfClosed bool          // handedOff is closed: nothing more is sent
+	graceOver  bool          // Shutdown stopped waiting for abandoned fetches' answers
 	lastRead   atomic.Int64  // unix nanoseconds of the last frame read
 
 	closeWrite chan struct{} // closed by Shutdown: half-close and stop writing
@@ -206,8 +214,9 @@ func (c *Client) Close() error {
 }
 
 // Shutdown closes the client gracefully. New calls fail with ErrClosed at
-// once. Fetches whose callers gave up are answered first, so deliveries
-// that still arrive for them are given back (R-38). The client then
+// once. Fetches whose callers gave up are answered first (for up to
+// half a second), so deliveries that still arrive for them are given back
+// (R-38). The client then
 // half-closes the connection, so the server
 // finishes the requests in flight; long polls (Fetch with Wait) end early
 // with no deliveries. Shutdown waits for every outstanding response, or
@@ -234,6 +243,14 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	c.checkDrainedLocked()
 	c.checkHandedOffLocked()
 	c.mu.Unlock()
+
+	grace := time.AfterFunc(releaseGrace, func() {
+		c.mu.Lock()
+		c.graceOver = true
+		c.checkHandedOffLocked()
+		c.mu.Unlock()
+	})
+	defer grace.Stop()
 
 	var closeErr error
 	select {
@@ -384,12 +401,15 @@ func (c *Client) abandon(id uint64, f *goiv1.Frame, ch chan result) {
 // settleTimeout; call it after unlocking. A failure leaves the deliveries
 // to the server's redelivery after their ack wait.
 //
-// The Nack is registered under the same lock that saw the answer, so
-// Shutdown, which waits for abandoned fetches and registered requests
-// before its half-close, sends it before the half-close: unlike other
-// calls it is accepted while the client closes (F-006). After the
-// server's GoAway it isn't sent: the server reads nothing more (R-26).
-// c.mu must be held.
+// Unlike other calls it is accepted while the client closes (F-006).
+// For an abandoned fetch answered from the reader, it is registered under
+// the lock that took the fetch off the abandoned list, so Shutdown, which
+// waits (up to releaseGrace) for abandoned fetches and registered
+// requests before its half-close, sends it first. In abandon's race path
+// (the answer came as the caller gave up) there is a window in which
+// Shutdown may half-close first; the deliveries then wait for their ack
+// wait. After the server's GoAway it isn't sent: the server reads nothing
+// more (R-26). c.mu must be held.
 func (c *Client) releaseLocked(lf lateFetch, r *goiv1.FetchResult) func() {
 	if len(r.GetDeliveries()) == 0 || c.err != nil || c.pending == nil || c.goAway != nil || c.halfClosed {
 		return func() {}
@@ -482,10 +502,10 @@ func (c *Client) handOffDone() {
 // checkHandedOffLocked closes handedOff when Shutdown waits, no
 // registered request is still on its way to the writer, and no abandoned
 // fetch still waits for its answer (whose give-back Nack must go out
-// before the half-close, F-006). From then on nothing more is sent.
-// c.mu must be held.
+// before the half-close, F-006) unless releaseGrace has passed. From then
+// on nothing more is sent. c.mu must be held.
 func (c *Client) checkHandedOffLocked() {
-	if c.handedOff == nil || c.sending != 0 || len(c.abandoned) != 0 || c.halfClosed {
+	if c.handedOff == nil || c.sending != 0 || (len(c.abandoned) != 0 && !c.graceOver) || c.halfClosed {
 		return
 	}
 	c.halfClosed = true
