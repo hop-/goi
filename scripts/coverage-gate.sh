@@ -24,7 +24,9 @@ fi
 module="$(go list -m)"
 
 awk -v module="$module" -v floor="$floor" '
-	NR == 1 && /^mode:/ { next }
+	# The profile starts with a "mode:" line; concatenated profiles repeat
+	# it, so skip it wherever it appears.
+	/^mode:/ { next }
 	{
 		# file:startLine.startCol,endLine.endCol numStmts count
 		split($1, loc, ":")
@@ -56,9 +58,11 @@ awk -v module="$module" -v floor="$floor" '
 		printf "%-50s %10s %8s  %s\n", "package", "statements", "covered", "result"
 		for (i = 1; i <= n; i++) {
 			p = names[i]
+			# Strip the module prefix as a literal string: the module path
+			# may hold regex metacharacters (".", "+"), so sub() is unsafe.
 			rel = p
-			sub("^" module "/?", "", rel)
-			if (rel == "") rel = "."
+			if (p == module) rel = "."
+			else if (index(p, module "/") == 1) rel = substr(p, length(module) + 2)
 			if (p == module || rel ~ /^api\/goi\/v1(\/|$)/ || rel ~ /^examples(\/|$)/) {
 				printf "%-50s %10d %8s  %s\n", rel, total[p], "-", "excluded"
 				continue
