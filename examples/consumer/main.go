@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hop-/goi/client"
@@ -29,13 +30,36 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	err := run(ctx, os.Args[1:], os.Stdout)
-	if errors.Is(err, flag.ErrHelp) {
-		return
-	}
-	if err != nil {
+	code := exitStatus(err)
+	if code == 1 {
 		fmt.Fprintln(os.Stderr, "consumer:", err)
+	}
+	if code != 0 {
 		stop()
-		os.Exit(1)
+		os.Exit(code)
+	}
+}
+
+// usageError is a flag parse error. The flag package has already printed
+// it with the usage, so main exits 2 (the flag convention) without
+// printing it again.
+type usageError struct{ err error }
+
+func (e usageError) Error() string { return e.err.Error() }
+func (e usageError) Unwrap() error { return e.err }
+
+// exitStatus maps run's error to the exit status: 0 for none or -h, 2 for
+// a flag parse error (already printed), 1 for anything else (main prints
+// it).
+func exitStatus(err error) int {
+	var usage usageError
+	switch {
+	case err == nil, errors.Is(err, flag.ErrHelp):
+		return 0
+	case errors.As(err, &usage):
+		return 2
+	default:
+		return 1
 	}
 }
 
@@ -52,7 +76,10 @@ func run(ctx context.Context, args []string, out io.Writer) (err error) {
 	concurrency := fs.Int("concurrency", 1, "handlers running at once")
 	fail := fs.String("fail", "", `nack the first delivery of the message whose "seq" header has this value`)
 	if err = fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError{err}
 	}
 	if *n < 0 {
 		return errors.New("-n must not be negative")
@@ -82,20 +109,28 @@ func run(ctx context.Context, args []string, out io.Writer) (err error) {
 	// handlers have returned and their messages are settled.
 	ctx, done := context.WithCancel(ctx)
 	defer done()
+	// Handlers run concurrently (-concurrency): only the acked counter
+	// is atomic and only the writes to out are locked, so the handlers
+	// themselves never wait for each other. With -concurrency > 1, handlers
+	// already running when the count reaches -n still finish and ack, so a
+	// few more than -n messages can be acked.
 	var (
-		mu    sync.Mutex
-		acked int
+		outMu sync.Mutex
+		acked atomic.Int64
 	)
+	printf := func(format string, args ...any) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		fmt.Fprintf(out, format, args...)
+	}
 	handler := func(_ context.Context, d client.Delivery) error {
-		mu.Lock()
-		defer mu.Unlock()
 		if *fail != "" && d.Headers["seq"] == *fail && d.DeliveryCount == 1 {
-			fmt.Fprintf(out, "offset %d attempt %d: %q failed, nacking\n", d.Offset, d.DeliveryCount, d.Payload)
+			printf("offset %d attempt %d: %q failed, nacking\n", d.Offset, d.DeliveryCount, d.Payload)
 			return errors.New("simulated failure") // nack: delivered again
 		}
-		acked++
-		fmt.Fprintf(out, "offset %d attempt %d: %q processed\n", d.Offset, d.DeliveryCount, d.Payload)
-		if *n > 0 && acked >= *n {
+		count := acked.Add(1)
+		printf("offset %d attempt %d: %q processed\n", d.Offset, d.DeliveryCount, d.Payload)
+		if *n > 0 && count >= int64(*n) {
 			done() // stop after this delivery is acked
 		}
 		return nil // ack

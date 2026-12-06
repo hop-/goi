@@ -52,8 +52,12 @@ go run ./examples/consumer -group audit            # a second group gets every m
 | `-topic` | `orders` | Topic to consume |
 | `-group` | `billing` | Consumer group (created at the topic's earliest message on first use) |
 | `-n` | `0` | Stop after this many acked messages; `0` runs until interrupted |
-| `-concurrency` | `1` | Handlers running at once |
+| `-concurrency` | `1` | Handlers running at once (with more than 1, a few more than `-n` messages can be acked: handlers already running when the count is reached still finish) |
 | `-fail` | none | `seq` header value whose first delivery is nacked |
+
+A flag error (an unknown flag, a malformed value) is printed once, with the
+usage, and both examples exit with status 2, as Go's `flag` package does;
+other errors exit 1.
 
 A typical session, with the server running:
 

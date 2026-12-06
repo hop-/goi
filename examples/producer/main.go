@@ -27,13 +27,36 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	err := run(ctx, os.Args[1:], os.Stdout)
-	if errors.Is(err, flag.ErrHelp) {
-		return
-	}
-	if err != nil {
+	code := exitStatus(err)
+	if code == 1 {
 		fmt.Fprintln(os.Stderr, "producer:", err)
+	}
+	if code != 0 {
 		stop()
-		os.Exit(1)
+		os.Exit(code)
+	}
+}
+
+// usageError is a flag parse error. The flag package has already printed
+// it with the usage, so main exits 2 (the flag convention) without
+// printing it again.
+type usageError struct{ err error }
+
+func (e usageError) Error() string { return e.err.Error() }
+func (e usageError) Unwrap() error { return e.err }
+
+// exitStatus maps run's error to the exit status: 0 for none or -h, 2 for
+// a flag parse error (already printed), 1 for anything else (main prints
+// it).
+func exitStatus(err error) int {
+	var usage usageError
+	switch {
+	case err == nil, errors.Is(err, flag.ErrHelp):
+		return 0
+	case errors.As(err, &usage):
+		return 2
+	default:
+		return 1
 	}
 }
 
@@ -47,7 +70,10 @@ func run(ctx context.Context, args []string, out io.Writer) (err error) {
 	topic := fs.String("topic", "orders", "topic to publish to (auto-created by default)")
 	n := fs.Int("n", 10, "number of messages to publish")
 	if err = fs.Parse(args); err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError{err}
 	}
 	if *n < 1 {
 		return errors.New("-n must be at least 1")
