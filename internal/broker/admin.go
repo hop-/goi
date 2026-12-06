@@ -191,10 +191,21 @@ func (b *Broker) ReplayDLQ(ctx context.Context, topic string, limit int) (int, e
 		return 0, fmt.Errorf("%s: %w: max %d must be 1-%d", op, ErrInvalidArgument, limit, MaxFetchMessages)
 	}
 	dlq := DLQName(topic)
+	// Both must exist; checked DLQ first, as the stores do, so a missing
+	// pair reports the DLQ. Unknown names allocate no topic state.
+	dlqTS, err := b.acquireExisting(ctx, dlq)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
+	topicTS, err := b.acquireExisting(ctx, topic)
+	if err != nil {
+		b.release(dlq, dlqTS)
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
 	// Lock order: the topic, then its DLQ. Nothing else holds two topic
 	// locks, so this can't deadlock.
-	unlock := b.lockTopic(topic)
-	unlockDLQ := b.lockTopic(dlq)
+	unlock := b.lockState(topic, topicTS)
+	unlockDLQ := b.lockState(dlq, dlqTS)
 	offsets, err := b.store.ReplayDLQ(ctx, dlq, topic, limit, b.now(), func(m Message) NewMessage {
 		return replayed(dlq, m)
 	})
