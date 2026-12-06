@@ -10,8 +10,9 @@
 #
 # Build:   docker build --build-arg VERSION=v0.1.0 -t goi .
 # Run:     docker run -d -p 4554:4554/tcp -p 4554:4554/udp -p 4555:4555 -v goi-data:/data goi
-# Release: .github/workflows/docker.yml builds and smoke-tests the image on
-#          v* tags. Publishing is disabled until the registry is chosen.
+# Release: .github/workflows/docker.yml builds and smoke-tests the image,
+#          and on v* tags publishes hovhannespalyan/goi to Docker Hub
+#          (linux/amd64, linux/arm64); DOCKERHUB.md is the Hub overview.
 
 # The build stage runs on the builder's own platform and cross-compiles
 # for TARGETOS/TARGETARCH (CGO_ENABLED=0; the SQLite driver is pure Go), so
@@ -22,7 +23,8 @@
 FROM --platform=$BUILDPLATFORM golang:1.27@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=dev
+# Without --build-arg VERSION the binary reports the R-37 fallback.
+ARG VERSION=v0.0.0-dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download

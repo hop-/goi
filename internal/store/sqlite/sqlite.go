@@ -28,7 +28,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/hop-/goi/internal/broker"
 
@@ -56,6 +55,11 @@ type Options struct {
 	// NoCreate makes Open fail with ErrNoDatabase, creating nothing, when
 	// the directory has no goi database (the offline utils commands).
 	NoCreate bool
+	// NoUpgrade makes Open fail with ErrNeedsUpgrade, changing nothing,
+	// for a file of the previous storage format instead of upgrading it.
+	// With NoCreate too, the format check only reads the file
+	// (goi utils verify).
+	NoUpgrade bool
 }
 
 // Store is a broker.Store backed by SQLite. It is safe for concurrent use.
@@ -66,7 +70,14 @@ type Store struct {
 	writer  *sql.DB // one connection: serializes writes
 	readers *sql.DB // read-only connections
 
-	closed    atomic.Bool
+	// mu guards closed against the in-flight count: a call registers in
+	// inflight under mu.RLock only while closed is false, and Close sets
+	// closed under mu.Lock before it waits, so no call can start once
+	// Close has begun and Close never closes the pools or releases the
+	// lock under a running call.
+	mu        sync.RWMutex
+	closed    bool
+	inflight  sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -94,8 +105,8 @@ func dsn(path string, readOnly bool) string {
 // takes the data-directory lock dir/goi.lock (ErrDataDirInUse while
 // another process or Store holds it, R-30), then checks the file's format
 // (R-29): a new or empty file is created, the current format opens, the
-// previous one is migrated, and anything else fails with
-// ErrIncompatibleStore. The lock is held until Close.
+// previous one is migrated (or, with Options.NoUpgrade, fails with
+// ErrNeedsUpgrade), and anything else fails with ErrIncompatibleStore. The lock is held until Close.
 func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -129,7 +140,7 @@ func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 	if lock.unsupported {
 		opts.Logger.Warn("data-directory locking is not supported on "+runtime.GOOS+"; never run two goi processes on one data directory", "dir", dir)
 	}
-	if err := checkFormat(ctx, path, opts.NoCreate, opts.Logger); err != nil {
+	if err := checkFormat(ctx, path, opts.NoCreate, opts.NoUpgrade, opts.Logger); err != nil {
 		return nil, err
 	}
 	s := &Store{path: path, log: opts.Logger, lock: lock}
@@ -163,12 +174,17 @@ func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 // Path returns the database file's path.
 func (s *Store) Path() string { return s.path }
 
-// Close closes both pools, then releases the data-directory lock. Later
+// Close stops new calls, blocks until the running ones return, closes
+// both pools, then releases the data-directory lock. It doesn't cancel
+// running calls: cancel their contexts first for a prompt close. Later
 // calls return the first call's result; other methods fail with
-// broker.ErrUnavailable after Close.
+// broker.ErrUnavailable once Close has begun.
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
-		s.closed.Store(true)
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.inflight.Wait()
 		err := errors.Join(s.readers.Close(), s.writer.Close())
 		if err != nil {
 			err = fmt.Errorf("closing %s: %w", s.path, err)
@@ -178,26 +194,37 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
-func (s *Store) check(ctx context.Context) error {
+// enter registers a call that uses the pools; the caller must call the
+// returned done when it no longer uses them. It fails with ctx's error, or
+// with broker.ErrUnavailable once Close has begun.
+func (s *Store) enter(ctx context.Context) (done func(), err error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	if s.closed.Load() {
-		return fmt.Errorf("sqlite store: %w: closed", broker.ErrUnavailable)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, fmt.Errorf("sqlite store: %w: closed", broker.ErrUnavailable)
 	}
-	return nil
+	s.inflight.Add(1)
+	return s.inflight.Done, nil
 }
 
-// write runs fn in one write transaction and commits it; an error from fn
-// rolls everything back.
+// write runs fn in one write transaction and commits it; an error from fn,
+// or a panic in it, rolls everything back.
 func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	if err := s.check(ctx); err != nil {
+	done, err := s.enter(ctx)
+	if err != nil {
 		return err
 	}
+	defer done()
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite store: begin: %w", err)
 	}
+	// Ends the transaction if fn panics; a no-op (sql.ErrTxDone) after
+	// Commit or the Rollback below.
+	defer func() { _ = tx.Rollback() }()
 	if err := fn(tx); err != nil {
 		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
 			return errors.Join(err, fmt.Errorf("sqlite store: rollback: %w", rerr))
@@ -212,13 +239,17 @@ func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx) error) error {
 
 // read runs fn in one read-only transaction on the read pool.
 func (s *Store) read(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	if err := s.check(ctx); err != nil {
+	done, err := s.enter(ctx)
+	if err != nil {
 		return err
 	}
+	defer done()
 	tx, err := s.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("sqlite store: begin read: %w", err)
 	}
+	// Ends the transaction if fn panics; a no-op after the Rollback below.
+	defer func() { _ = tx.Rollback() }()
 	// A read transaction has nothing to commit; Rollback ends it. Its
 	// error matters only when fn succeeded.
 	err = fn(tx)

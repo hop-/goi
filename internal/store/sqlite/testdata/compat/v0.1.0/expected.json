@@ -1,0 +1,127 @@
+{
+  "version": "v0.1.0",
+  "format_version": 1,
+  "topics": [
+    {
+      "name": "events",
+      "created_at_ms": 1760000001000,
+      "max_age_ms": 0,
+      "max_messages": 0,
+      "ack_wait_ms": 43200000,
+      "max_deliver": 0,
+      "next_offset": 4,
+      "messages": [
+        {
+          "offset": 2,
+          "published_at_ms": 1760000004000,
+          "payload": "ZTI="
+        },
+        {
+          "offset": 3,
+          "published_at_ms": 1760000004000,
+          "payload": "ZTM="
+        }
+      ],
+      "groups": [
+        {
+          "name": "reader",
+          "created_at_ms": 1760000010000,
+          "next_offset": 2,
+          "pending": []
+        }
+      ]
+    },
+    {
+      "name": "orders",
+      "created_at_ms": 1760000000000,
+      "max_age_ms": 604800000,
+      "max_messages": 1000,
+      "ack_wait_ms": 30000,
+      "max_deliver": 5,
+      "next_offset": 6,
+      "messages": [
+        {
+          "offset": 1,
+          "published_at_ms": 1760000002000,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "payload": "eyJpZCI6MX0="
+        },
+        {
+          "offset": 2,
+          "published_at_ms": 1760000002000,
+          "payload": "eyJpZCI6Mn0="
+        },
+        {
+          "offset": 3,
+          "published_at_ms": 1760000002000,
+          "payload": "AAEC/w=="
+        },
+        {
+          "offset": 4,
+          "published_at_ms": 1760000002000,
+          "payload": ""
+        },
+        {
+          "offset": 5,
+          "published_at_ms": 1760000003000,
+          "headers": {
+            "k": "",
+            "trace": "abc"
+          },
+          "payload": "Zml2ZQ=="
+        }
+      ],
+      "groups": [
+        {
+          "name": "audit",
+          "created_at_ms": 1760000005000,
+          "next_offset": 2,
+          "pending": []
+        },
+        {
+          "name": "billing",
+          "created_at_ms": 1760000005000,
+          "next_offset": 4,
+          "pending": [
+            {
+              "offset": 1,
+              "delivery_count": 2,
+              "deadline_ms": 1760000067000
+            },
+            {
+              "offset": 3,
+              "delivery_count": 1,
+              "deadline_ms": 1760000036000
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "orders.dlq",
+      "created_at_ms": 1760000009000,
+      "max_age_ms": 0,
+      "max_messages": 0,
+      "ack_wait_ms": 30000,
+      "max_deliver": 0,
+      "next_offset": 2,
+      "messages": [
+        {
+          "offset": 1,
+          "published_at_ms": 1760000009000,
+          "headers": {
+            "content-type": "application/json",
+            "goi-dlq-group": "audit",
+            "goi-dlq-offset": "1",
+            "goi-dlq-reason": "max_deliver",
+            "goi-dlq-topic": "orders"
+          },
+          "payload": "eyJpZCI6MX0="
+        }
+      ],
+      "groups": []
+    }
+  ]
+}

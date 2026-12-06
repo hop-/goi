@@ -14,7 +14,9 @@ const maxProblems = 100
 
 // VerifyReport is the result of Store.Verify.
 type VerifyReport struct {
-	Path          string   `json:"path"`
+	Path string `json:"path"`
+	// FormatVersion is the storage format verified, or 0 (unknown) when
+	// the file failed the format check.
 	FormatVersion int      `json:"format_version"`
 	OK            bool     `json:"ok"`
 	Topics        int64    `json:"topics"`
@@ -34,17 +36,39 @@ func (r *VerifyReport) problem(format string, args ...any) {
 }
 
 // invariants are the offset rules a consistent database keeps, each a
-// query listing the violations as (description) rows.
-var invariants = []struct{ name, query string }{
+// query listing the violations and the function that describes one row.
+// Names are quoted with Go's %q, like goi's other messages.
+var invariants = []struct {
+	name, query string
+	describe    func(*sql.Rows) (string, error)
+}{
 	{"group next offset beyond the topic's next offset", `
-		SELECT printf('group %Q of topic %Q: next offset %d > topic next offset %d', g.name, t.name, g.next_offset, t.next_offset)
-		FROM groups g JOIN topics t ON t.id = g.topic_id WHERE g.next_offset > t.next_offset`},
+		SELECT g.name, t.name, g.next_offset, t.next_offset
+		FROM groups g JOIN topics t ON t.id = g.topic_id WHERE g.next_offset > t.next_offset`,
+		func(rows *sql.Rows) (string, error) {
+			var group, topic string
+			var next, topicNext int64
+			err := rows.Scan(&group, &topic, &next, &topicNext)
+			return fmt.Sprintf("group %q of topic %q: next offset %d > topic next offset %d", group, topic, next, topicNext), err
+		}},
 	{"pending offset not below the group's next offset", `
-		SELECT printf('group %Q of topic %Q: pending offset %d >= next offset %d', g.name, t.name, p."offset", g.next_offset)
-		FROM pending p JOIN groups g ON g.id = p.group_id JOIN topics t ON t.id = g.topic_id WHERE p."offset" >= g.next_offset`},
+		SELECT g.name, t.name, p."offset", g.next_offset
+		FROM pending p JOIN groups g ON g.id = p.group_id JOIN topics t ON t.id = g.topic_id WHERE p."offset" >= g.next_offset`,
+		func(rows *sql.Rows) (string, error) {
+			var group, topic string
+			var off, next int64
+			err := rows.Scan(&group, &topic, &off, &next)
+			return fmt.Sprintf("group %q of topic %q: pending offset %d >= next offset %d", group, topic, off, next), err
+		}},
 	{"message offset not below the topic's next offset", `
-		SELECT printf('topic %Q: message offset %d >= next offset %d', t.name, m."offset", t.next_offset)
-		FROM messages m JOIN topics t ON t.id = m.topic_id WHERE m."offset" >= t.next_offset`},
+		SELECT t.name, m."offset", t.next_offset
+		FROM messages m JOIN topics t ON t.id = m.topic_id WHERE m."offset" >= t.next_offset`,
+		func(rows *sql.Rows) (string, error) {
+			var topic string
+			var off, next int64
+			err := rows.Scan(&topic, &off, &next)
+			return fmt.Sprintf("topic %q: message offset %d >= next offset %d", topic, off, next), err
+		}},
 }
 
 // Verify checks the open database (offline, under the data-directory
@@ -87,8 +111,8 @@ func (s *Store) Verify(ctx context.Context) (VerifyReport, error) {
 		}
 		for _, inv := range invariants {
 			if err := eachRow(ctx, tx, inv.query, func(rows *sql.Rows) error {
-				var msg string
-				if err := rows.Scan(&msg); err != nil {
+				msg, err := inv.describe(rows)
+				if err != nil {
 					return err
 				}
 				r.problem("%s", msg)

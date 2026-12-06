@@ -18,12 +18,12 @@ See [PROJECT.md](PROJECT.md) for context. Agent-facing docs: `goi docs mcp`, `go
 | `server.go` | `Options{Version, Admin, MaxResultBytes, Logger}`, `New(backend, opts)`, `Server.MCP()`; `DefaultMaxResultBytes` (1 MiB), `DefaultMax` (10) |
 | `backend.go` | `Backend` interface (the broker's request methods), `BrokerBackend{Broker}` |
 | `tools.go` | Typed input/output structs, `toolSpec`/`newSpec`, annotation helpers, the tool list, `registerTools` (admin tools only with `Admin`) |
-| `handlers.go` | Tool handlers: argument mapping, payload encoding, result bounds, give-back of deliveries that don't fit |
+| `handlers.go` | Tool handlers: argument mapping, payload encoding, result bounds |
 | `errors.go` | `ErrorCodes`, `ErrorCodeDescriptions`, `ErrorCodeOf`, `[code]` error rendering |
 | `http.go` | `HTTPHandler(HTTPOptions{MaxRequestBodyBytes, Auth, Logger})` (`/mcp` + `/healthz`; larger bodies get 413), `Middleware`, `Auth` hook, `RequestBodyBytes`, `NewHTTPListener` (an app `Listener` and `Drainer`), `Drain` |
 | `stdio.go` | `ServeIO(ctx, r, w)`: one session over newline-delimited JSON-RPC; EOF ends it with nil |
 | `docs.go` | `ToolDocs`, `DocsTopics` (fills the generated `tools` and `errors` topics), `Instructions`, `registerDocsResources` (`goi://docs/<topic>`) |
-| `remote/remote.go` | `remote.New(*client.Client)`: `Backend` over the Go client |
+| `remote/remote.go` | `remote.New(*client.Client)`: `Backend` over the Go client; `remote.NewRedialing(c, dial)` redials lazily (used by `goi mcp`) |
 | `internal/payload/payload.go` | Text/base64 encoding shared with `goi client` |
 
 ## Tools
@@ -48,8 +48,8 @@ from `tools.go`; `TestToolAnnotations` pins them.
 - **Result bounds (R-33):** `fetch` and `peek` default `max` to `DefaultMax` (10; the CLI fetch
   defaults to 1) and stop at `MCP_MAX_RESULT_BYTES` (1 MiB), always returning at least one
   message. With `BrokerBackend` the bound goes to the broker as `FetchRequest.MaxBytes`; the remote
-  backend fetches one message at a time and gives back (nack, no delay) at most one delivery that
-  doesn't fit.
+  backend sends it as the wire `max_bytes` (R-39), so a bounded fetch or peek is one round trip
+  and nothing is given back.
 - **Errors (R-34):** a failing call returns an MCP tool error (`isError: true`) whose text reads
   `[code] action: cause (hint: …)`, the same through both backends. Codes are `ErrorCodes`
   (the spec §4.5 set). Schema-validation errors raised by the SDK keep the SDK's text.
@@ -67,14 +67,21 @@ from `tools.go`; `TestToolAnnotations` pins them.
   exists, spec-interfaces §11). Request bodies are capped by `RequestBodyBytes(MAX_MESSAGE_BYTES)`.
 - `/healthz`: `200 {"status":"ok","version":…}`; `503 {"status":"unavailable"}` after `Drain`;
   `405` for non-GET. No token. `goi healthcheck` and the Docker `HEALTHCHECK` probe it.
+- The `http.Server` sets `IdleTimeout` 2 min and no `WriteTimeout` (a long-poll fetch may write
+  late).
 - Shutdown: the listener is a `Drainer`; `Drain` ends waiting fetches with empty results and
-  flips `/healthz` to 503, then the HTTP server shuts down.
+  flips `/healthz` to 503, then the HTTP server shuts down. `HTTPListener.Shutdown` always cancels
+  its base context.
 
 ## stdio bridge (`goi mcp`, `internal/cmd/mcp.go`)
 
 - Dials `--url` (`GOI_URL`, default `quic://127.0.0.1:4554`, with `--ca-file`/`--insecure`)
-  within 10 s, exits 1 if it can't; then `mcpserver.New(remote.New(c), …).ServeIO(ctx, stdin,
-  stdout)`. It never opens storage, so it runs next to the server.
+  within 10 s, exits 1 if it can't; then serves `mcpserver.New(remote.NewRedialing(c, dial), …)`
+  over stdin/stdout (`ServeIO`). It never opens storage, so it runs next to the server.
+- **Redial:** once the connection's `Done` closes (a server restart), the next call redials: at
+  most one dial per call, failed dials back off 100 ms → 5 s (calls inside the backoff fail
+  `unavailable` without dialing). A failed call is never retried, since a failed publish may have
+  committed. `Backend.Close` closes the current connection.
 - `--mcp-admin` (`MCP_ADMIN`) and `--mcp-max-result-bytes` apply to the bridge itself.
 - stdout carries only MCP messages; logs go to stderr. EOF on stdin ends the bridge with exit 0;
   requests still in flight at EOF are cancelled (an SDK behaviour, so clients keep stdin open

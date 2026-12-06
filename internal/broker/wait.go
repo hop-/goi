@@ -21,7 +21,10 @@ func (ts *topicState) wait() <-chan struct{} {
 func (b *Broker) fetchWait(ctx context.Context, req FetchRequest, limit int, wait time.Duration) ([]Delivery, error) {
 	// Hold the topic's state for the whole wait, so a publish's signal
 	// finds the notifier this fetch waits on.
-	ts := b.acquire(req.Topic)
+	ts, err := b.acquireExisting(ctx, req.Topic)
+	if err != nil {
+		return nil, err
+	}
 	defer b.release(req.Topic, ts)
 	var timeout <-chan time.Time
 	for {

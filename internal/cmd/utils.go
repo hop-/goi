@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/hop-/goi/internal/broker"
@@ -76,8 +77,9 @@ invariants (every group's next offset is at most its topic's, and every
 pending offset is below its group's next offset).
 
 It prints one line per problem and a summary line, or the report as JSON
-with --format json, and exits 1 when it found a problem, 0 otherwise. Like
-the server, it upgrades a database of the previous storage format.`,
+with --format json, and exits 1 when it found a problem, 0 otherwise. It
+never changes the file: a database of the previous storage format, which
+the server would upgrade, is reported as needing an upgrade (exit 1).`,
 		Example: `  goi utils verify
   goi utils verify -R /var/lib/goi --format json`,
 		Args: cobra.NoArgs,
@@ -94,10 +96,18 @@ the server, it upgrades a database of the previous storage format.`,
 }
 
 // openOffline opens the store in dir for a utils command: never creating
-// it, with notices on stderr, and with the lock hint on ErrDataDirInUse.
+// it, never upgrading it (a previous-format file fails with
+// sqlite.ErrNeedsUpgrade and the format check only reads it), with notices
+// on stderr, and with the lock hint on ErrDataDirInUse. No offline utils
+// command changes the file's format.
+// openSQLite is sqlite.Open; tests swap it to see the options the utils
+// commands open with (goi has one storage format, so no file can show
+// whether NoUpgrade was set).
+var openSQLite = sqlite.Open
+
 func openOffline(ctx context.Context, stderr io.Writer, dir string) (*sqlite.Store, error) {
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	s, err := sqlite.Open(ctx, dir, sqlite.Options{Logger: log, NoCreate: true})
+	s, err := openSQLite(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: true})
 	if errors.Is(err, sqlite.ErrDataDirInUse) {
 		return nil, fmt.Errorf(`%w (hint: a goi server is running on this data directory; inspect it with "goi client topics stats TOPIC", see "goi client --help")`, err)
 	}
@@ -157,7 +167,7 @@ func utilsStats(ctx context.Context, stdout, stderr io.Writer, dir, format strin
 }
 
 // collectStats reads the stats report from s; now decides which pending
-// entries are expired. Lag is computed as the broker's GroupStats does.
+// entries are expired. Expired and lag come from broker.ComputeGroupStats.
 func collectStats(ctx context.Context, s *sqlite.Store, now time.Time) (utilsStatsJSON, error) {
 	rep := utilsStatsJSON{Path: s.Path(), FormatVersion: sqlite.FormatVersion, Topics: []utilsTopicJSON{}}
 	var err error
@@ -196,18 +206,11 @@ func collectStats(ctx context.Context, s *sqlite.Store, now time.Time) (utilsSta
 }
 
 func groupStatsJSON(g broker.GroupState, counts broker.TopicCounts, now time.Time) utilsGroupJSON {
-	gj := utilsGroupJSON{Name: g.Name, CreatedAt: timeJSON(g.CreatedAt), NextOffset: g.NextOffset, AckFloor: g.AckFloor(), Pending: int64(len(g.Pending))}
-	for _, p := range g.Pending {
-		if !p.Deadline.After(now) {
-			gj.Expired++
-		}
+	st := broker.ComputeGroupStats(g, counts, now)
+	return utilsGroupJSON{
+		Name: g.Name, CreatedAt: timeJSON(g.CreatedAt), NextOffset: g.NextOffset,
+		AckFloor: st.AckFloor, Pending: st.Pending, Expired: st.Expired, Lag: st.Lag,
 	}
-	earliest := counts.FirstOffset
-	if earliest == 0 {
-		earliest = counts.NextOffset
-	}
-	gj.Lag = max(counts.NextOffset-max(g.NextOffset, earliest), 0)
-	return gj
 }
 
 func writeStatsText(w io.Writer, rep utilsStatsJSON) error {
@@ -217,8 +220,12 @@ func writeStatsText(w io.Writer, rep utilsStatsJSON) error {
 		out.printf("No topics\n")
 	}
 	for _, t := range rep.Topics {
-		out.printf("%s: %d message(s), %d bytes, offsets %d-%d (next %d), %d group(s); max_age %s, max_messages %d, ack_wait %s, max_deliver %d\n",
-			t.Name, t.Count, t.Bytes, t.FirstOffset, max(t.NextOffset-1, 0), t.NextOffset, len(t.Groups),
+		messages := fmt.Sprintf("no messages (next %d)", t.NextOffset)
+		if t.Count > 0 {
+			messages = fmt.Sprintf("%d message(s), %d bytes, offsets %d-%d (next %d)", t.Count, t.Bytes, t.FirstOffset, t.NextOffset-1, t.NextOffset)
+		}
+		out.printf("%s: %s, %d group(s); max_age %s, max_messages %d, ack_wait %s, max_deliver %d\n",
+			t.Name, messages, len(t.Groups),
 			t.Settings.MaxAge, t.Settings.MaxMessages, t.Settings.AckWait, t.Settings.MaxDeliver)
 		for _, g := range t.Groups {
 			out.printf("  └─ %s: next %d, ack floor %d, pending %d (%d expired), lag %d\n",
@@ -239,8 +246,9 @@ func utilsVerify(ctx context.Context, stdout, stderr io.Writer, dir, format stri
 	var rep sqlite.VerifyReport
 	s, err := openOffline(ctx, stderr, dir)
 	switch {
-	case errors.Is(err, sqlite.ErrIncompatibleStore):
-		rep = sqlite.VerifyReport{Path: filepath.Join(dir, sqlite.FileName), FormatVersion: sqlite.FormatVersion, Problems: []string{err.Error()}}
+	case errors.Is(err, sqlite.ErrIncompatibleStore), errors.Is(err, sqlite.ErrNeedsUpgrade):
+		// The format is what failed: unknown (0).
+		rep = sqlite.VerifyReport{Path: filepath.Join(dir, sqlite.FileName), Problems: []string{err.Error()}}
 	case err != nil:
 		return fmt.Errorf("verify: %w", err)
 	default:
@@ -275,8 +283,12 @@ func writeVerifyText(w io.Writer, r sqlite.VerifyReport) error {
 	if !r.OK {
 		status = fmt.Sprintf("%d problem(s)", len(r.Problems)+r.Omitted)
 	}
-	out.printf("verify: %s: %s, storage format %d, %d topic(s), %d group(s), %d message(s), %d pending\n",
-		status, r.Path, r.FormatVersion, r.Topics, r.Groups, r.Messages, r.Pending)
+	format := "unknown"
+	if r.FormatVersion > 0 {
+		format = strconv.Itoa(r.FormatVersion)
+	}
+	out.printf("verify: %s: %s, storage format %s, %d topic(s), %d group(s), %d message(s), %d pending\n",
+		status, r.Path, format, r.Topics, r.Groups, r.Messages, r.Pending)
 	return out.err
 }
 

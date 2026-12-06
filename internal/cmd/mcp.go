@@ -27,6 +27,9 @@ server.
 The server address is --url, else GOI_URL, else quic://127.0.0.1:4554,
 with --ca-file (GOI_CA_FILE) and --insecure (GOI_INSECURE) as for
 "goi client". The bridge connects at start and exits 1 if it can't.
+If the connection is lost later (a server restart, say), the next tool
+call reconnects; a call that failed is not retried, since a publish may
+already have committed.
 The tools are those of the server's MCP HTTP endpoint; the admin tools
 (create, update, delete and purge topics, reset and delete groups, replay
 the DLQ) are listed only with --mcp-admin (MCP_ADMIN) on the bridge.
@@ -61,19 +64,29 @@ func newMCPCmd(cfg *config.Config) *cobra.Command {
 // over stdin and stdout until stdin ends or ctx is cancelled, then closes
 // the connection.
 func runMCPBridge(ctx context.Context, cfg *config.Config, stdin io.Reader, stdout io.Writer, log *slog.Logger) (err error) {
-	dctx, cancel := context.WithTimeout(ctx, mcpDialTimeout)
-	c, err := client.Dial(dctx, cfg.URL, clientOptions(cfg)...)
-	cancel()
+	dial := func(ctx context.Context) (*client.Client, error) {
+		dctx, cancel := context.WithTimeout(ctx, mcpDialTimeout)
+		defer cancel()
+		return client.Dial(dctx, cfg.URL, clientOptions(cfg)...)
+	}
+	c, err := dial(ctx)
 	if err != nil {
 		return dialHint(fmt.Errorf("connecting to the goi server: %w", err))
 	}
+	backend := remote.NewRedialing(c, func(ctx context.Context) (*client.Client, error) {
+		c, err := dial(ctx)
+		if err == nil {
+			log.Info("goi mcp: reconnected", "url", cfg.URL, "server_version", c.ServerVersion())
+		}
+		return c, err
+	})
 	defer func() {
-		if cerr := c.Close(); cerr != nil && err == nil {
+		if cerr := backend.Close(); cerr != nil && err == nil {
 			err = fmt.Errorf("closing the connection: %w", cerr)
 		}
 	}()
 	log.Info("goi mcp: serving MCP over stdio", "url", cfg.URL, "server_version", c.ServerVersion(), "admin", cfg.MCPAdmin)
-	srv, err := mcpserver.New(remote.New(c), mcpserver.Options{
+	srv, err := mcpserver.New(backend, mcpserver.Options{
 		Version:        getVersion(),
 		Admin:          cfg.MCPAdmin,
 		MaxResultBytes: int64(cfg.MCPMaxResultBytes),

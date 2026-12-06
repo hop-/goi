@@ -50,7 +50,15 @@ jobs:
           fail=0
           found=0
           for pkg in $(go list ./...); do
-            for target in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
+            # A package whose test binary does not build must fail the
+            # job, not look like a package without fuzz targets.
+            if ! list="$(go test -list '^Fuzz' "$pkg" 2>&1)"; then
+              echo "$list"
+              echo "::error::go test -list failed for $pkg"
+              fail=1
+              continue
+            fi
+            for target in $(printf '%s\n' "$list" | grep '^Fuzz' || true); do
               found=$((found + 1))
               echo "::group::$pkg $target"
               if ! go test -run '^$' -fuzz "^${target}\$" -fuzztime "$FUZZ_TIME" "$pkg"; then

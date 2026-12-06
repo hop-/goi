@@ -2,6 +2,11 @@
 // spec rule listed there is named by at least one test, every rule a test
 // names is listed, and every test the table names exists in the package
 // the table says.
+//
+// The scan counts any R-<n> word in a _test.go file (or a TestR<n> name)
+// as naming that rule; it can't tell whether the test exercises the rule.
+// The TESTING.md table, checked per package, is the real map: keep it
+// curated, listing the tests that actually prove each rule.
 package rules
 
 import (

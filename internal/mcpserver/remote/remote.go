@@ -8,22 +8,101 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/hop-/goi/client"
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/mcpserver"
 )
 
-// Backend implements mcpserver.Backend over a client connection. The
-// connection belongs to the caller, which closes it.
+// Backend implements mcpserver.Backend over a client connection. With a
+// Dialer (NewRedialing) it redials lazily after the connection ends: the
+// next call dials once, and failed dials back off from 100 ms to 5 s
+// (calls in between fail unavailable at once). A call that failed is
+// never retried, since a publish may have committed (F-062).
 type Backend struct {
-	c *client.Client
+	dial Dialer
+
+	mu      sync.Mutex
+	c       *client.Client // nil after the connection ended and before a redial
+	backoff time.Duration  // the last wait after a failed dial
+	next    time.Time      // no dial before this
+	closed  bool
 }
+
+// Dialer opens a new connection to the server.
+type Dialer func(ctx context.Context) (*client.Client, error)
+
+// Redial backoff bounds (F-062).
+const (
+	minRedialBackoff = 100 * time.Millisecond
+	maxRedialBackoff = 5 * time.Second
+)
 
 var _ mcpserver.Backend = (*Backend)(nil)
 
-// New returns the backend that calls c.
+// New returns the backend that calls c and never redials. The connection
+// belongs to the caller, which closes it.
 func New(c *client.Client) *Backend { return &Backend{c: c} }
+
+// NewRedialing returns the backend that calls c and, once c's connection
+// has ended, redials with dial. The backend owns c and every connection it
+// dials; Close closes the current one.
+func NewRedialing(c *client.Client, dial Dialer) *Backend { return &Backend{c: c, dial: dial} }
+
+// Close closes the current connection of a redialing backend and stops
+// redials. Calls after it fail unavailable. For a backend from New it only
+// stops calls; the caller still closes its connection.
+func (b *Backend) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	c := b.c
+	b.c = nil
+	if c == nil || b.dial == nil {
+		return nil
+	}
+	return c.Close()
+}
+
+// conn returns the connection for a call: the current one while it is
+// alive, else (with a Dialer) a new one, dialed at most once per call and
+// not before the backoff after a failed dial has passed.
+func (b *Backend) conn(ctx context.Context) (*client.Client, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, fmt.Errorf("%w: %w", broker.ErrUnavailable, client.ErrClosed)
+	}
+	if b.c != nil {
+		select {
+		case <-b.c.Done():
+		default:
+			return b.c, nil
+		}
+		if b.dial == nil {
+			return b.c, nil // its calls fail with why the connection ended
+		}
+		// The connection has ended; closing it only releases what is left.
+		_ = b.c.Close()
+		b.c = nil
+	}
+	if b.dial == nil {
+		return nil, fmt.Errorf("%w: %w", broker.ErrUnavailable, client.ErrClosed)
+	}
+	if wait := time.Until(b.next); wait > 0 {
+		return nil, fmt.Errorf("%w: the connection to the goi server was lost; reconnecting, next attempt in %s", broker.ErrUnavailable, wait.Round(time.Millisecond))
+	}
+	c, err := b.dial(ctx)
+	if err != nil {
+		b.backoff = min(max(2*b.backoff, minRedialBackoff), maxRedialBackoff)
+		b.next = time.Now().Add(b.backoff)
+		return nil, wrap(fmt.Errorf("reconnecting to the goi server: %w", err))
+	}
+	b.c, b.backoff, b.next = c, 0, time.Time{}
+	return c, nil
+}
 
 // wrap returns a client error as the tools expect it. A server error
 // (*client.Error) reads "[code] message"; the tools add the code
@@ -58,64 +137,34 @@ func (e *serverError) Error() string {
 func (e *serverError) Unwrap() error { return e.err }
 
 func (b *Backend) Publish(ctx context.Context, topic string, msgs []mcpserver.NewMessage) ([]int64, error) {
+	c, err := b.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
 	cm := make([]client.Message, len(msgs))
 	for i, m := range msgs {
 		cm[i] = client.Message{Headers: m.Headers, Payload: m.Payload}
 	}
-	offs, err := b.c.Publish(ctx, topic, cm...)
+	offs, err := c.Publish(ctx, topic, cm...)
 	return offs, wrap(err)
 }
 
-// Fetch delivers messages. The wire protocol bounds a fetch by the
-// server's MAX_FETCH_BYTES only, so with req.MaxBytes set the backend
-// fetches one message at a time (the first with the wait, the rest
-// without) until req.Max deliveries or req.MaxBytes bytes are reached. The
-// one delivery that would pass the byte bound is given back at once (a
-// nack without delay): at most one per call, instead of every delivery
-// over the bound. Without req.MaxBytes it is one fetch of req.Max.
+// Fetch delivers messages in one request; req.MaxBytes is the wire
+// Fetch's max_bytes, so the server bounds the result (R-39).
 func (b *Backend) Fetch(ctx context.Context, req mcpserver.FetchRequest) ([]mcpserver.Delivery, error) {
-	opts := client.FetchOptions{Max: req.Max, Wait: req.Wait, Start: client.StartEarliest}
+	c, err := b.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	opts := client.FetchOptions{Max: req.Max, Wait: req.Wait, Start: client.StartEarliest, MaxBytes: req.MaxBytes}
 	if req.Start == mcpserver.StartLatest {
 		opts.Start = client.StartLatest
 	}
-	if req.MaxBytes <= 0 {
-		ds, err := b.c.Fetch(ctx, req.Topic, req.Group, opts)
-		if err != nil {
-			return nil, wrap(err)
-		}
-		return deliveries(ds), nil
-	}
-	opts.Max = 1
-	ds, err := b.c.Fetch(ctx, req.Topic, req.Group, opts)
-	if err != nil || len(ds) == 0 {
+	ds, err := c.Fetch(ctx, req.Topic, req.Group, opts)
+	if err != nil {
 		return nil, wrap(err)
 	}
-	out := deliveries(ds)
-	total := out[0].Size()
-	opts.Wait = 0
-	for len(out) < req.Max && total < req.MaxBytes {
-		ds, err := b.c.Fetch(ctx, req.Topic, req.Group, opts)
-		if err != nil || len(ds) == 0 {
-			// The deliveries so far are pending and must reach the
-			// caller; a later failure only ends the batch early.
-			break
-		}
-		d := deliveries(ds)[0]
-		if total+d.Size() > req.MaxBytes {
-			b.giveBack(ctx, req.Topic, req.Group, d)
-			break
-		}
-		out = append(out, d)
-		total += d.Size()
-	}
-	return out, nil
-}
-
-// giveBack makes a delivery the caller has no room for available again at
-// once. If that fails, it comes back after its ack wait anyway.
-func (b *Backend) giveBack(ctx context.Context, topic, group string, d mcpserver.Delivery) {
-	// The result is not needed and a failure is harmless (see above).
-	_, _ = b.c.Nack(ctx, topic, group, []client.AckItem{{Offset: d.Offset, DeliveryCount: d.DeliveryCount}}, client.NackOptions{})
+	return deliveries(ds), nil
 }
 
 func deliveries(ds []client.Delivery) []mcpserver.Delivery {
@@ -142,22 +191,40 @@ func items(in []mcpserver.AckItem) []client.AckItem {
 }
 
 func (b *Backend) Ack(ctx context.Context, topic, group string, its []mcpserver.AckItem) (mcpserver.AckResult, error) {
-	r, err := b.c.Ack(ctx, topic, group, items(its))
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.AckResult{}, err
+	}
+	r, err := c.Ack(ctx, topic, group, items(its))
 	return mcpserver.AckResult{Acked: r.Acked, NotPending: r.NotPending}, wrap(err)
 }
 
 func (b *Backend) Nack(ctx context.Context, req mcpserver.NackRequest) (mcpserver.NackResult, error) {
-	r, err := b.c.Nack(ctx, req.Topic, req.Group, items(req.Items), client.NackOptions{Delay: req.Delay, DeadLetter: req.DeadLetter})
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.NackResult{}, err
+	}
+	r, err := c.Nack(ctx, req.Topic, req.Group, items(req.Items), client.NackOptions{Delay: req.Delay, DeadLetter: req.DeadLetter})
 	return mcpserver.NackResult{Nacked: r.Nacked, NotPending: r.NotPending}, wrap(err)
 }
 
 func (b *Backend) Extend(ctx context.Context, topic, group string, its []mcpserver.AckItem) (mcpserver.ExtendResult, error) {
-	r, err := b.c.Extend(ctx, topic, group, items(its))
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.ExtendResult{}, err
+	}
+	r, err := c.Extend(ctx, topic, group, items(its))
 	return mcpserver.ExtendResult{Extended: r.Extended, NotPending: r.NotPending}, wrap(err)
 }
 
-func (b *Backend) Peek(ctx context.Context, topic string, from int64, limit int) ([]mcpserver.Message, error) {
-	ms, err := b.c.Peek(ctx, topic, client.PeekOptions{From: from, Max: limit})
+// Peek reads messages in one request; maxBytes is the wire Peek's
+// max_bytes (R-39).
+func (b *Backend) Peek(ctx context.Context, topic string, from int64, limit int, maxBytes int64) ([]mcpserver.Message, error) {
+	c, err := b.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ms, err := c.Peek(ctx, topic, client.PeekOptions{From: from, Max: limit, MaxBytes: maxBytes})
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -184,7 +251,11 @@ func groupInfo(g client.GroupInfo) mcpserver.GroupInfo {
 }
 
 func (b *Backend) ListTopics(ctx context.Context) ([]mcpserver.TopicInfo, error) {
-	ts, err := b.c.ListTopics(ctx)
+	c, err := b.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ts, err := c.ListTopics(ctx)
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -196,7 +267,11 @@ func (b *Backend) ListTopics(ctx context.Context) ([]mcpserver.TopicInfo, error)
 }
 
 func (b *Backend) TopicStats(ctx context.Context, topic string) (mcpserver.TopicStats, error) {
-	st, err := b.c.TopicStats(ctx, topic)
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.TopicStats{}, err
+	}
+	st, err := c.TopicStats(ctx, topic)
 	if err != nil {
 		return mcpserver.TopicStats{}, wrap(err)
 	}
@@ -210,7 +285,11 @@ func (b *Backend) TopicStats(ctx context.Context, topic string) (mcpserver.Topic
 }
 
 func (b *Backend) ListGroups(ctx context.Context, topic string) ([]mcpserver.GroupInfo, error) {
-	gs, err := b.c.ListGroups(ctx, topic)
+	c, err := b.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	gs, err := c.ListGroups(ctx, topic)
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -222,7 +301,11 @@ func (b *Backend) ListGroups(ctx context.Context, topic string) ([]mcpserver.Gro
 }
 
 func (b *Backend) GroupStats(ctx context.Context, topic, group string) (mcpserver.GroupStats, error) {
-	st, err := b.c.GroupStats(ctx, topic, group)
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.GroupStats{}, err
+	}
+	st, err := c.GroupStats(ctx, topic, group)
 	if err != nil {
 		return mcpserver.GroupStats{}, wrap(err)
 	}
@@ -236,7 +319,11 @@ func settingsUpdate(u mcpserver.SettingsUpdate) client.TopicSettingsUpdate {
 }
 
 func (b *Backend) CreateTopic(ctx context.Context, topic string, upd mcpserver.SettingsUpdate) (mcpserver.TopicInfo, error) {
-	t, err := b.c.CreateTopic(ctx, topic, settingsUpdate(upd))
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.TopicInfo{}, err
+	}
+	t, err := c.CreateTopic(ctx, topic, settingsUpdate(upd))
 	if err != nil {
 		return mcpserver.TopicInfo{}, wrap(err)
 	}
@@ -244,7 +331,11 @@ func (b *Backend) CreateTopic(ctx context.Context, topic string, upd mcpserver.S
 }
 
 func (b *Backend) UpdateTopic(ctx context.Context, topic string, upd mcpserver.SettingsUpdate) (mcpserver.TopicInfo, error) {
-	t, err := b.c.UpdateTopic(ctx, topic, settingsUpdate(upd))
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.TopicInfo{}, err
+	}
+	t, err := c.UpdateTopic(ctx, topic, settingsUpdate(upd))
 	if err != nil {
 		return mcpserver.TopicInfo{}, wrap(err)
 	}
@@ -252,11 +343,19 @@ func (b *Backend) UpdateTopic(ctx context.Context, topic string, upd mcpserver.S
 }
 
 func (b *Backend) DeleteTopic(ctx context.Context, topic string) error {
-	return wrap(b.c.DeleteTopic(ctx, topic))
+	c, err := b.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return wrap(c.DeleteTopic(ctx, topic))
 }
 
 func (b *Backend) PurgeTopic(ctx context.Context, topic string) error {
-	return wrap(b.c.PurgeTopic(ctx, topic))
+	c, err := b.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return wrap(c.PurgeTopic(ctx, topic))
 }
 
 // resetKinds maps the broker's reset kinds to the client's.
@@ -268,7 +367,11 @@ var resetKinds = map[broker.ResetKind]client.ResetKind{
 }
 
 func (b *Backend) ResetGroup(ctx context.Context, topic, group string, to mcpserver.ResetTarget) (mcpserver.GroupInfo, error) {
-	g, err := b.c.ResetGroup(ctx, topic, group, client.ResetTarget{Kind: resetKinds[to.Kind], Offset: to.Offset, Time: to.Time})
+	c, err := b.conn(ctx)
+	if err != nil {
+		return mcpserver.GroupInfo{}, err
+	}
+	g, err := c.ResetGroup(ctx, topic, group, client.ResetTarget{Kind: resetKinds[to.Kind], Offset: to.Offset, Time: to.Time})
 	if err != nil {
 		return mcpserver.GroupInfo{}, wrap(err)
 	}
@@ -276,10 +379,18 @@ func (b *Backend) ResetGroup(ctx context.Context, topic, group string, to mcpser
 }
 
 func (b *Backend) DeleteGroup(ctx context.Context, topic, group string) error {
-	return wrap(b.c.DeleteGroup(ctx, topic, group))
+	c, err := b.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return wrap(c.DeleteGroup(ctx, topic, group))
 }
 
 func (b *Backend) ReplayDLQ(ctx context.Context, topic string, limit int) (int, error) {
-	n, err := b.c.ReplayDLQ(ctx, topic, limit)
+	c, err := b.conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n, err := c.ReplayDLQ(ctx, topic, limit)
 	return n, wrap(err)
 }

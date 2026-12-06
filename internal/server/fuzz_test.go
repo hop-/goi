@@ -69,6 +69,22 @@ func FuzzSession(f *testing.F) {
 		fuzzReq(17, &goiv1.Frame{Body: &goiv1.Frame_Welcome{Welcome: &goiv1.Welcome{}}}),
 		&goiv1.Frame{Body: &goiv1.Frame_GoAway{GoAway: &goiv1.GoAway{}}},
 	))
+	// R-38: Cancel of a waiting fetch, of a fetch that got deliveries, of
+	// an unknown or finished request, and with a non-zero frame request_id.
+	cancel := func(id uint64) *goiv1.Frame {
+		return &goiv1.Frame{Body: &goiv1.Frame_Cancel{Cancel: &goiv1.Cancel{RequestId: id}}}
+	}
+	f.Add(fuzzFrames(f, hello,
+		fuzzReq(1, &goiv1.Frame{Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "c", Group: "g", Max: 2, WaitMs: 30000}}}),
+		cancel(1),
+		cancel(1),
+		cancel(99),
+		fuzzReq(2, &goiv1.Frame{Body: &goiv1.Frame_Publish{Publish: &goiv1.Publish{Topic: "c", Messages: []*goiv1.NewMessage{{Payload: []byte("x")}}}}}),
+		fuzzReq(3, &goiv1.Frame{Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "c", Group: "g", Max: 2, MaxBytes: 1}}}),
+		cancel(3),
+		fuzzReq(7, cancel(2)),
+		cancel(0),
+	))
 
 	store := memory.New()
 	f.Cleanup(func() { _ = store.Close() })

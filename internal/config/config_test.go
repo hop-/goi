@@ -187,8 +187,14 @@ func TestPrecedence(t *testing.T) {
 			if err := fs.Parse([]string{"--" + s.Flag + "=" + flagValues[s.Flag]}); err != nil {
 				t.Fatal(err)
 			}
-			if got := s.value(&c).String(); got == envVal {
-				t.Errorf("flag didn't override env value %s", envVal)
+			// The flag's parsed value, set on a fresh config without flags.
+			fresh := Default("/h")
+			want := s.value(&fresh)
+			if err := want.Set(flagValues[s.Flag]); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.value(&c).String(); got == envVal || got != want.String() {
+				t.Errorf("flag over env: %s, want the flag's value %s (env %s)", got, want.String(), envVal)
 			}
 		})
 	}

@@ -60,11 +60,19 @@ protocol from the SDK. `goi version --json` reports all three.
 - Unit tests in every package; `storetest.Run` conformance for both stores; in-process end-to-end
   tests in `internal/app`, `internal/cmd`, `internal/mcpserver/remote`.
 - `test/e2e` builds the binary with the test's own toolchain (`runtime.GOROOT()`) and runs it:
-  SIGKILL durability (`TestR12KillLosesNoAcknowledgedPublish`) and SIGTERM exit 0
-  (`TestSIGTERMExitsZero`). `-short` skips the build and these tests.
+  SIGKILL durability (`TestR12KillLosesNoAcknowledgedPublish`), SIGTERM exit 0
+  (`TestSIGTERMExitsZero`), and a second SIGTERM ending a slow shutdown
+  (`TestSecondSignalEndsSlowShutdown`, which builds a second binary with `-tags goi_e2e`: that tag
+  compiles `internal/cmd/slowstop_e2e.go`, which sets `testShutdownHook` (called by `runServer`,
+  `app.go`, at the end of a signal-started shutdown) to block; the hook leaves signal handling
+  alone, so only `execute`'s `context.AfterFunc(ctx, stop)` lets the second signal through; normal
+  builds never set the hook). `-short` skips the build and these tests.
+- Timing: tests wait for state, not for real time. Long polls run on a fake clock
+  (`testutil.FakeClock`; `parkClock` in `internal/server`, which can't import testutil) and tests
+  wait until the poll is parked (its timer armed) before acting.
 - Fuzz: `FuzzFrameDecode` (`internal/wire`), `FuzzSession` (`internal/server`); seeds run in
   `go test`, CI fuzzes 30 s each, `nightly.yml` 5 min each plus a `-race` stress loop.
-- **Rule map:** every spec rule R-1–R-37 must be named by a test (`TestR<n>…` or a `// R-n`
+- **Rule map:** every spec rule R-1–R-39 must be named by a test (`TestR<n>…` or a `// R-n`
   comment) and listed in TESTING.md's table; `test/rules` (`TestRuleMap`) fails otherwise, and
   when the table names a test that doesn't exist.
 - Coverage: `make cover` → `scripts/coverage-gate.sh` (≥ 80% per package; `api/goi/v1`,
@@ -79,31 +87,40 @@ protocol from the SDK. `goi version --json` reports all three.
 | --- | --- | --- |
 | `test.yml` | PRs, pushes to `master`, manual | lint; `go test -race` on min and stable Go plus a `CGO_ENABLED=0` build; coverage gate; buf lint + generated code up to date; 30 s of each fuzz target |
 | `nightly.yml` | daily 03:41 UTC, manual | every fuzz target for 5 min; the suite repeated under `-race` |
-| `docker.yml` | `v*` tags; PRs touching the image inputs | tag check, hadolint, build `linux/amd64` with `VERSION`, smoke test |
+| `docker.yml` | `v*` tags; manual (`workflow_dispatch` with a tag); PRs touching the image inputs | tag check, compat-fixture check (releases), hadolint, build `linux/amd64` with `VERSION`, smoke test; releases then push `hovhannespalyan/goi` multi-arch and sync `DOCKERHUB.md` |
 
 The Makefile targets run the same commands as CI; change both together.
 
 ## Releasing
 
-Releases are git tags `vX.Y.Z` (optional `-prerelease`). No release has been cut yet.
+Releases are git tags `vX.Y.Z` (optional `-prerelease`). No release has been cut yet; the first
+is planned as `v0.1.0`, whose fixture is already committed.
+
+**One-time setup:** add the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a
+Docker Hub access token with Read, Write, Delete scope) under Settings → Secrets and variables →
+Actions. PR runs never use them.
 
 1. **Before tagging:** `test` is green on the release commit, and the latest `nightly` run too
-   (or run the fuzz targets locally). Update the README if user-visible behaviour changed.
-2. **Tag and push** `vX.Y.Z`. `docker.yml` then:
-   - validates the tag and lints the `Dockerfile` (hadolint);
+   (or run the fuzz targets locally). Update the README and `DOCKERHUB.md` if user-visible
+   behaviour changed.
+2. **Compatibility fixture (every release, before the tag):** on the release commit, generate the
+   fixture with `go run ./internal/store/sqlite/compatgen -out
+   internal/store/sqlite/testdata/compat/vX.Y.Z -version vX.Y.Z`, run `TestCompatFixtures`, and
+   commit it (exact steps in that directory's `README.md`; `.gitignore` lets its `*.db` through).
+   Never edit or regenerate an existing fixture.
+3. **Tag and push** `vX.Y.Z`. `docker.yml` then:
+   - validates the tag and fails if `internal/store/sqlite/testdata/compat/<tag>/` is missing;
+   - lints the `Dockerfile` (hadolint 2.12.0 via `docker run`, command and exit code echoed);
    - builds `linux/amd64` with `VERSION=<tag>` (stamped into `cmd.Version`);
    - smoke-tests the image without secrets: user `65532:65532`; the container becomes healthy
      (Docker `HEALTHCHECK` = `goi healthcheck`); `goi healthcheck` via `docker exec`;
      `GET /healthz`; `version --json` reports the tag; `docker stop -t 15` exits 0 in under 15 s.
-3. **Publishing is disabled.** Where images go (Docker Hub, GHCR, or nowhere yet) is an open
-   question for the project owner. When it is answered, add login, a multi-arch
-   (`linux/amd64,linux/arm64`) build-push with provenance and SBOM, and the registry secrets,
-   after the smoke test (cachydb's `docker.yml` is the model).
-4. **Compatibility fixture (every release):** after tagging, generate the release's fixture with
-   its own code using `internal/store/sqlite/compatgen` in a worktree of the tag, and commit it as
-   `internal/store/sqlite/testdata/compat/vX.Y.Z/` (exact commands in that directory's
-   `README.md`). `TestCompatFixtures` then checks that every later version reads it. Never edit
-   or regenerate an existing fixture.
+   - **publishes** (tags and `workflow_dispatch` only): checks the secrets, logs in to Docker Hub,
+     builds and pushes `hovhannespalyan/goi:{X.Y.Z, X.Y, latest}` for `linux/amd64,linux/arm64`
+     with provenance (`mode=max`) and SBOM, then syncs `DOCKERHUB.md` to the Docker Hub overview.
+4. **Republish** an existing tag (a failed push, a changed overview): run `docker` from the
+   Actions tab (`workflow_dispatch`) with the tag; the tag must contain this workflow and its
+   fixture. A Dockerfile without `--build-arg VERSION` reports `v0.0.0-dev`.
 
 Local image check (what the smoke test does):
 
@@ -117,7 +134,7 @@ docker rm goi-smoke
 
 **Image maintenance:** the `golang:1.27` builder and `gcr.io/distroless/static-debian12:nonroot`
 base are pinned by digest (comments name the tags); bump them together with `go.mod`'s Go version.
-The workflow's actions are pinned to major tags (hadolint-action to a full version).
+The workflow's actions are pinned to major tags; the hadolint image to a full version (`v2.12.0`).
 
 ## Format changes
 
@@ -135,4 +152,5 @@ The workflow's actions are pinned to major tags (hadolint-action to a full versi
 - Compression: only `none`. One QUIC stream per connection. No metrics export.
 - The data-directory lock is a no-op (with a WARN) on platforms without flock (Windows).
 - `goi mcp` cancels requests still in flight when stdin closes (SDK behaviour).
-- No release and no compatibility fixture yet (`TestCompatFixtures` skips); no published image.
+- No release yet; the Docker Hub publish path has not run on GitHub Actions (it needs the
+  secrets and a first tag).

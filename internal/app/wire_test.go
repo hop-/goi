@@ -17,31 +17,46 @@ import (
 	"github.com/hop-/goi/internal/config"
 	"github.com/hop-/goi/internal/server"
 	"github.com/hop-/goi/internal/store/sqlite"
+	"github.com/hop-/goi/internal/testutil"
 	"github.com/hop-/goi/internal/wire"
 )
 
 const maxFrame = 8 << 20
 
 // AC-12, R-26: with no handler given, the app serves the wire protocol
-// over the broker on QUIC and TCP, reports its version in Welcome, and on
-// shutdown sends GoAway before Run returns.
+// over the broker on QUIC, TCP and TCP+TLS (TLS_CERT/TLS_KEY set), reports
+// its version in Welcome, and on shutdown sends GoAway before Run returns.
 func TestWireProtocolEndToEnd(t *testing.T) {
-	for _, transport := range []string{server.TransportTCP, server.TransportQUIC} {
+	for _, transport := range []string{server.TransportTCP, server.TransportTLS, server.TransportQUIC} {
 		t.Run(transport, func(t *testing.T) {
-			a, err := New(testConfig(t), nil, slog.New(slog.DiscardHandler), WithVersion("v1.2.3"))
+			c := testConfig(t)
+			var cert testutil.Cert
+			if transport == server.TransportTLS {
+				cert = testutil.SelfSignedCert(t)
+				c.TLSCert, c.TLSKey = cert.CertFile, cert.KeyFile
+			}
+			a, err := New(c, nil, slog.New(slog.DiscardHandler), WithVersion("v1.2.3"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			cancel, res := start(t, a)
 			var s wire.Stream
-			if transport == server.TransportTCP {
+			switch transport {
+			case server.TransportTCP:
 				c, err := net.Dial("tcp", addrOf(t, a, transport))
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer c.Close()
 				s = c
-			} else {
+			case server.TransportTLS:
+				c, err := tls.Dial("tcp", addrOf(t, a, transport), cert.ClientTLS())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				s = c
+			default:
 				q := dialQUIC(t, addrOf(t, a, transport), &tls.Config{InsecureSkipVerify: true})
 				s = q
 			}
@@ -90,7 +105,7 @@ func TestWireProtocolEndToEnd(t *testing.T) {
 			if d := time.Since(begin); d > 3*time.Second {
 				t.Errorf("shutdown took %v", d)
 			}
-			if transport == server.TransportTCP {
+			if transport != server.TransportQUIC {
 				if _, err := wire.ReadFrame(s, maxFrame); !errors.Is(err, io.EOF) {
 					t.Errorf("after GoAway: %v, want EOF", err)
 				}

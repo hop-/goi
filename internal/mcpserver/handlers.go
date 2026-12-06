@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/payload"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -144,7 +145,7 @@ func (s *Server) listTopics(ctx context.Context, _ *mcp.CallToolRequest, _ ListT
 	out := ListTopicsOutput{Topics: make([]TopicSummary, 0, len(topics))}
 	for _, t := range topics {
 		st, err := s.backend.TopicStats(ctx, t.Name)
-		if errors.Is(err, errNotFound) {
+		if errors.Is(err, broker.ErrNotFound) {
 			continue // deleted since it was listed
 		}
 		if err != nil {
@@ -193,7 +194,7 @@ func (s *Server) peek(ctx context.Context, _ *mcp.CallToolRequest, in PeekInput)
 	if in.FromOffset < 0 {
 		return nil, PeekOutput{}, invalidArgf("peek", "from_offset %d must not be negative", in.FromOffset)
 	}
-	msgs, err := s.backend.Peek(ctx, in.Topic, in.FromOffset, limit)
+	msgs, err := s.backend.Peek(ctx, in.Topic, in.FromOffset, limit, s.maxResultBytes)
 	if err != nil {
 		return nil, PeekOutput{}, toolError(err)
 	}
@@ -250,7 +251,11 @@ func (s *Server) fetch(ctx context.Context, _ *mcp.CallToolRequest, in FetchInpu
 
 // fetchUntilDrain runs a fetch whose wait (long poll) ends early, with an
 // empty result, when the server starts shutting down (Drain), like the
-// wire protocol's long polls (R-26).
+// wire protocol's long polls (R-26). A fetch cut short that way fails
+// with the context's error, or with a remote server's cancelled error
+// (R-38 answers a cancelled fetch so); any cancelled code counts as
+// drained. A remote fetch that is cancelled after the server recorded its
+// deliveries has them released by the server (R-38).
 func (s *Server) fetchUntilDrain(ctx context.Context, req FetchRequest) ([]Delivery, error) {
 	if req.Wait <= 0 {
 		return s.backend.Fetch(ctx, req)
@@ -265,7 +270,7 @@ func (s *Server) fetchUntilDrain(ctx context.Context, req FetchRequest) ([]Deliv
 		}
 	}()
 	ds, err := s.backend.Fetch(pollCtx, req)
-	if err != nil && ctx.Err() == nil && s.Draining() && errors.Is(err, context.Canceled) {
+	if err != nil && ctx.Err() == nil && s.Draining() && broker.Code(err) == broker.CodeCancelled {
 		return nil, nil
 	}
 	return ds, err
@@ -274,7 +279,7 @@ func (s *Server) fetchUntilDrain(ctx context.Context, req FetchRequest) ([]Deliv
 // release gives back deliveries a fetch result has no room for, so they
 // are delivered again at once instead of after their ack wait. Both
 // backends bound a fetch by FetchRequest.MaxBytes themselves (the remote
-// one gives back at most one delivery per call), so this is a fallback for
+// one through the wire Fetch's max_bytes, R-39), so this is a fallback for
 // a backend that returns more. A failure is logged: the deliveries then
 // come back after their ack wait.
 func (s *Server) release(ctx context.Context, topic, group string, ds []Delivery) {
@@ -335,7 +340,7 @@ func (s *Server) listGroups(ctx context.Context, _ *mcp.CallToolRequest, in Topi
 	out := ListGroupsOutput{Groups: make([]GroupSummary, 0, len(groups))}
 	for _, g := range groups {
 		st, err := s.backend.GroupStats(ctx, in.Topic, g.Name)
-		if errors.Is(err, errNotFound) {
+		if errors.Is(err, broker.ErrNotFound) {
 			continue // deleted since it was listed
 		}
 		if err != nil {
@@ -459,7 +464,7 @@ func (s *Server) deleteGroup(ctx context.Context, _ *mcp.CallToolRequest, in Gro
 
 func (s *Server) replayDLQ(ctx context.Context, _ *mcp.CallToolRequest, in ReplayDLQInput) (*mcp.CallToolResult, ReplayDLQOutput, error) {
 	if in.Max < 0 || in.Max > MaxFetchMessages {
-		return nil, ReplayDLQOutput{}, invalidArgf("replay dlq", "max %d must be 1-%d", in.Max, MaxFetchMessages)
+		return nil, ReplayDLQOutput{}, invalidArgf("replay dlq", "max %d must be 0-%d (0 means %d)", in.Max, MaxFetchMessages, MaxFetchMessages)
 	}
 	n, err := s.backend.ReplayDLQ(ctx, in.Topic, in.Max)
 	if err != nil {

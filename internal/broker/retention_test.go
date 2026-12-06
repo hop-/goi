@@ -179,6 +179,8 @@ func TestR10RunAppliesRetentionOnInterval(t *testing.T) {
 }
 
 // Run runs on the caller's goroutine and starts none of its own.
+// It counts the process's goroutines, so it must not run alongside other
+// tests: no test in this package calls t.Parallel.
 func TestRunStartsNoGoroutines(t *testing.T) {
 	e := newEnv(t, func(o *broker.Options) { o.RetentionInterval = time.Millisecond })
 	e.createTopic(t, "t", broker.SettingsUpdate{MaxMessages: ptr(int64(1))})

@@ -465,7 +465,12 @@ func TestAdminTools(t *testing.T) {
 	if replay.Replayed != 0 {
 		t.Errorf("second replay_dlq: %+v", replay)
 	}
-	wantCode(t, callErr(t, cs, "replay_dlq", map[string]any{"topic": "t", "max": 1001}), broker.CodeInvalidArgument)
+	tooMany := callErr(t, cs, "replay_dlq", map[string]any{"topic": "t", "max": 1001})
+	wantCode(t, tooMany, broker.CodeInvalidArgument)
+	// F-066: 0 is accepted (the default), so the text names 0-1000.
+	if !strings.Contains(tooMany, "max 1001 must be 0-1000 (0 means 1000)") {
+		t.Errorf("replay_dlq max error = %q", tooMany)
+	}
 	wantCode(t, callErr(t, cs, "replay_dlq", map[string]any{"topic": "t", "max": -1}), broker.CodeInvalidArgument)
 	wantCode(t, callErr(t, cs, "replay_dlq", map[string]any{"topic": "nope"}), broker.CodeNotFound)
 

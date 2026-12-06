@@ -4,4 +4,6 @@ __debug_bin
 build
 bin
 *.db
+# Storage compat fixtures are committed databases.
+!internal/store/sqlite/testdata/compat/**/*.db
 cover.out

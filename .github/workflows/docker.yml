@@ -1,23 +1,33 @@
-# Builds the goi Docker image and smoke-tests it.
+# Builds the goi Docker image, smoke-tests it and publishes it to Docker Hub.
 #
 # - pull_request touching the image inputs: lint the Dockerfile, build
 #   linux/amd64 and smoke-test it. Nothing is pushed and no secrets are
 #   used, so PRs from forks run it too.
-# - push of a v* tag: validate the tag, then the same build and smoke test
-#   with VERSION=<tag>.
+# - push of a v* tag: validate the tag, check that the release commits its
+#   storage compat fixture (internal/store/sqlite/testdata/compat/<tag>/),
+#   run the same checks with VERSION=<tag>, then a multi-arch push of
+#   hovhannespalyan/goi:{X.Y.Z, X.Y, latest} (linux/amd64, linux/arm64)
+#   with provenance and SBOM, then a sync of DOCKERHUB.md to the Docker Hub
+#   overview.
+# - workflow_dispatch: re-publish an existing tag (it must contain this
+#   workflow and its compat fixture).
 #
-# Publishing is disabled: where release images go (Docker Hub, GHCR, or
-# nowhere yet) is an open question of plan 018
-# (ai-docs/plans/018-goi-restructure-and-v1-spec/tech-approach.md, "Open
-# questions"). Once it is answered, add login and a multi-arch
-# (linux/amd64, linux/arm64) build-push step after the smoke test, as
-# cachydb's docker.yml does. See dev-docs/DEVELOPMENT.md, "Releasing".
+# Required repository secrets for publishing: DOCKERHUB_USERNAME and
+# DOCKERHUB_TOKEN (a Docker Hub access token with Read, Write, Delete
+# scope). See dev-docs/DEVELOPMENT.md, "Releasing". The publish path
+# mirrors cachydb's docker.yml.
 name: docker
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re-)publish, e.g. v0.1.0"
+        required: true
+        type: string
   pull_request:
     paths:
       - "Dockerfile"
@@ -37,6 +47,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  IMAGE: hovhannespalyan/goi
   SMOKE_IMAGE: goi:test
   SMOKE_CONTAINER: goi-smoke
 
@@ -49,35 +60,96 @@ jobs:
         id: version
         env:
           EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          if [ "$EVENT" = "push" ]; then
-            tag="$GITHUB_REF_NAME"
+          case "$EVENT" in
+            workflow_dispatch) tag="$INPUT_TAG" ;;
+            push) tag="$GITHUB_REF_NAME" ;;
+            *) tag="" ;;
+          esac
+          if [ -n "$tag" ]; then
             if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
               echo "::error::'$tag' is not a release tag like v1.2.3"
               exit 1
             fi
             version="$tag"
+            release=true
           else
             version="v0.0.0-pr.${PR_NUMBER}"
+            release=false
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "version=$version"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version release=$release"
 
       - name: Check out
         uses: actions/checkout@v7
         with:
-          # The PR head for pull_request, the pushed tag otherwise.
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref }}
+          # The tag for workflow_dispatch, the PR head for pull_request,
+          # the pushed tag otherwise.
+          ref: >-
+            ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag)
+            || github.event_name == 'pull_request' && github.event.pull_request.head.sha
+            || github.ref }}
           persist-credentials: false
 
+      - name: Check the release's compat fixture
+        if: steps.version.outputs.release == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # Every release commits the storage fixture its own code wrote
+          # (internal/store/sqlite/testdata/compat/README.md), so later
+          # releases keep reading its data.
+          dir="internal/store/sqlite/testdata/compat/$TAG"
+          for f in "$dir/data/goi.db" "$dir/expected.json"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::$f is missing: generate the $TAG compat fixture with internal/store/sqlite/compatgen and commit it before tagging (internal/store/sqlite/testdata/compat/README.md)"
+              exit 1
+            fi
+          done
+          echo "compat fixture: $dir"
+
       - name: Lint the Dockerfile
-        uses: hadolint/hadolint-action@v3.5.0
-        with:
-          dockerfile: Dockerfile
+        run: |
+          # hadolint pinned by tag; its command and exit code are echoed so
+          # a failure is easy to read in the log.
+          cmd="docker run --rm -i hadolint/hadolint:v2.12.0 hadolint -"
+          echo "+ $cmd < Dockerfile"
+          set +e
+          $cmd < Dockerfile
+          code=$?
+          set -e
+          echo "hadolint exit code: $code"
+          exit "$code"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # The semver tags take the version from the resolved tag, so a
+          # workflow_dispatch run gets the same tags as the tag push. On
+          # pull requests there is no tag and no image tag is produced.
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.tag }},enable=${{ steps.version.outputs.release }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.tag }},enable=${{ steps.version.outputs.release }}
+          flavor: |
+            latest=auto
+          labels: |
+            org.opencontainers.image.title=goi
+            org.opencontainers.image.description=Lightweight message queue over QUIC and TCP with a built-in MCP server
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+      # ---- Smoke test: runs before any login or push, without secrets ----
 
       - name: Build the smoke-test image (linux/amd64)
         uses: docker/build-push-action@v7
@@ -89,11 +161,7 @@ jobs:
           # The local image store cannot hold attestations.
           provenance: false
           tags: ${{ env.SMOKE_IMAGE }}
-          labels: |
-            org.opencontainers.image.title=goi
-            org.opencontainers.image.description=Lightweight message queue over QUIC and TCP with a built-in MCP server
-            org.opencontainers.image.licenses=MIT
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
           cache-from: type=gha
@@ -154,6 +222,51 @@ jobs:
         if: always()
         run: docker logs "$SMOKE_CONTAINER" 2>&1 || true
 
-  # Publishing is intentionally absent; see the comment at the top. Until
-  # the registry question in plan 018 is answered, a v* tag builds and
-  # smoke-tests the image only.
+      # ---- Publish: tag and workflow_dispatch runs only ----
+
+      - name: Check the Docker Hub secrets
+        if: steps.version.outputs.release == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$DOCKERHUB_USERNAME" ] || missing="$missing DOCKERHUB_USERNAME"
+          [ -n "$DOCKERHUB_TOKEN" ] || missing="$missing DOCKERHUB_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::missing repository secret(s):$missing (Settings > Secrets and variables > Actions)"
+            exit 1
+          fi
+
+      - name: Log in to Docker Hub
+        if: steps.version.outputs.release == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push (linux/amd64, linux/arm64)
+        if: steps.version.outputs.release == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sync the Docker Hub overview
+        if: steps.version.outputs.release == 'true'
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.IMAGE }}
+          short-description: Lightweight message queue over QUIC and TCP with a built-in MCP server
+          readme-filepath: ./DOCKERHUB.md

@@ -89,10 +89,11 @@ func (h *SessionHandler) Handle(ctx context.Context, conn Conn) {
 	}
 	defer h.unregister(s)
 	// Close here, not only in the listener, so Shutdown can wait for the
-	// close: a QUIC close lingers until the last frames (GoAway) are
-	// delivered, and the listener's hard close after Shutdown would cut
-	// that short. The listener's second Close is harmless. Deferred, so a
-	// recovered panic still releases a waiting Shutdown.
+	// close: a QUIC or TCP/TLS close lingers until the last frames
+	// (GoAway) are delivered, and the listener's hard close after
+	// Shutdown would cut that short. The listener's second Close is
+	// harmless. Deferred, so a recovered panic still releases a waiting
+	// Shutdown.
 	defer close(s.closed)
 	defer func() { _ = conn.Close() }()
 	principal := broker.Principal{AuthToken: hello.GetAuthToken(), Name: hello.GetClientName() + "@" + conn.RemoteAddr().String()}
@@ -212,12 +213,80 @@ type session struct {
 	sem  chan struct{}     // in-flight request slots
 	reqs sync.WaitGroup    // in-flight requests
 
+	cmu     sync.Mutex
+	cancels map[uint64]*inflight // running requests by request_id, for Cancel (R-38)
+
 	draining   atomic.Bool
 	drainOnce  sync.Once
 	drainCh    chan struct{} // closed by drain
 	writerStop chan struct{} // closed when no more frames will be sent
 	quit       chan struct{} // closed when the session has ended
 	closed     chan struct{} // closed when its connection is closed
+}
+
+// inflight is a running request that a Cancel frame can end (R-38).
+type inflight struct {
+	cancel context.CancelCauseFunc
+}
+
+// errCancelRequested is the cause of a request context ended by the
+// client's Cancel frame (R-38). It wraps context.Canceled, so the answer's
+// code is cancelled.
+var errCancelRequested = fmt.Errorf("cancelled by the client: %w", context.Canceled)
+
+// cancelRequested reports whether ctx, a request's context, was ended by
+// the client's Cancel frame rather than by the session ending.
+func cancelRequested(ctx context.Context) bool {
+	return context.Cause(ctx) == errCancelRequested
+}
+
+// track registers a request so a Cancel frame can end it, and returns its
+// contexts: ctx for the request and poll for a long poll's wait, both
+// ending on Cancel; done unregisters it and releases the contexts. Only a
+// Fetch waits, so only a Fetch (isFetch) gets its own poll context; for
+// other requests poll is ctx, which they never use for a wait. A
+// request_id reused while still running replaces the older entry, which
+// done then leaves alone.
+func (s *session) track(id uint64, reqCtx, pollCtx context.Context, isFetch bool) (ctx, poll context.Context, done func()) {
+	ctx, cancel := context.WithCancelCause(reqCtx)
+	poll = ctx
+	release := func() {}
+	if isFetch {
+		var cancelPoll context.CancelFunc
+		poll, cancelPoll = context.WithCancel(pollCtx)
+		stop := context.AfterFunc(ctx, cancelPoll)
+		release = func() {
+			stop()
+			cancelPoll()
+		}
+	}
+	e := &inflight{cancel: cancel}
+	s.cmu.Lock()
+	if s.cancels == nil {
+		s.cancels = make(map[uint64]*inflight)
+	}
+	s.cancels[id] = e
+	s.cmu.Unlock()
+	return ctx, poll, func() {
+		s.cmu.Lock()
+		if s.cancels[id] == e {
+			delete(s.cancels, id)
+		}
+		s.cmu.Unlock()
+		release()
+		cancel(nil)
+	}
+}
+
+// cancelRequest ends a running request's context on the client's Cancel
+// frame (R-38); an unknown or finished request_id is ignored.
+func (s *session) cancelRequest(id uint64) {
+	s.cmu.Lock()
+	e := s.cancels[id]
+	s.cmu.Unlock()
+	if e != nil {
+		e.cancel(errCancelRequested)
+	}
 }
 
 // endReason is why the read loop stopped.
@@ -262,7 +331,14 @@ func (s *session) run(ctx context.Context) {
 	// bounds the wait; the listener's ctx cancels them after that), then
 	// the writer sends what is queued and exits. Every write is bounded
 	// by a deadline, so this can't hang on a peer that doesn't read.
+	ended := false // set when run returns without a panic
 	defer func() {
+		if !ended {
+			// A panic skipped the end handling below: cancel requests and
+			// polls first, so a long poll doesn't hold the teardown.
+			cancelPolls()
+			cancelReqs()
+		}
 		s.reqs.Wait()
 		close(s.writerStop)
 		<-writerDone
@@ -295,6 +371,7 @@ func (s *session) run(ctx context.Context) {
 		}
 		cancelReqs()
 	}
+	ended = true
 }
 
 // drain starts a graceful stop of the session: the read loop ends and
@@ -312,6 +389,7 @@ func (s *session) drain() {
 // readLoop reads frames until the connection ends or the session drains,
 // answering pings and starting a goroutine per request.
 func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
+	var parked chan struct{} // closed when the request waiting for a slot starts or ends
 	for {
 		if err := s.conn.SetReadDeadline(time.Now().Add(s.idle)); err != nil {
 			return endClosed, err
@@ -342,6 +420,10 @@ func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
 			continue
 		case *goiv1.Frame_Pong:
 			continue
+		case *goiv1.Frame_Cancel:
+			// R-38: a control frame, never answered.
+			s.cancelRequest(body.Cancel.GetRequestId())
+			continue
 		case *goiv1.Frame_GoAway:
 			return endClosed, nil
 		}
@@ -352,22 +434,59 @@ func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
 			}))
 			continue
 		}
-		// R-24: beyond MaxInflight, stop reading until a request finishes.
-		select {
-		case s.sem <- struct{}{}:
-		case <-s.drainCh:
-			return endDrain, nil
+		// R-24: beyond MaxInflight a request waits for a slot. One request
+		// waits on its own goroutine while the reader goes on reading, so
+		// control frames behind it (Ping, Cancel) are still handled
+		// (F-005); the next request waits for that one to start, and the
+		// reader stops reading until then. At most one request read
+		// beyond the limit is held, and every control frame is handled
+		// inline, so reading on can't grow memory.
+		if parked != nil {
+			select {
+			case <-parked:
+				parked = nil
+			case <-s.drainCh:
+				return endDrain, nil
+			}
 		}
 		s.reqs.Add(1)
-		go s.serveRequest(reqCtx, pollCtx, f)
+		// Tracked before the next frame is read, so a Cancel right after
+		// the request finds it, even while it waits for a slot.
+		ctx, poll, done := s.track(f.GetRequestId(), reqCtx, pollCtx, f.GetFetch() != nil)
+		select {
+		case s.sem <- struct{}{}:
+			go s.serveRequest(ctx, poll, f, done)
+		default:
+			parked = make(chan struct{})
+			go s.waitForSlot(ctx, poll, f, done, parked)
+		}
 	}
 }
 
-// serveRequest runs one request and queues its response. A panic answers
-// internal and ends only this connection (R-27).
-func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame) {
+// waitForSlot runs a request read beyond MaxInflight once a slot frees,
+// closing started when it no longer waits. A request whose context ends
+// first (the client's Cancel, or the session ending) never runs: it is
+// answered cancelled without taking a slot.
+func (s *session) waitForSlot(ctx, pollCtx context.Context, f *goiv1.Frame, done func(), started chan<- struct{}) {
+	select {
+	case s.sem <- struct{}{}:
+		close(started)
+		s.serveRequest(ctx, pollCtx, f, done)
+	case <-ctx.Done():
+		close(started)
+		defer s.reqs.Done()
+		defer done()
+		s.send(wire.ErrorFrame(f.GetRequestId(), fmt.Errorf("%s: %w", wire.BodyName(f), context.Cause(ctx))))
+	}
+}
+
+// serveRequest runs one request and queues its response, then calls
+// done and frees its slot. A panic answers internal and ends only this
+// connection (R-27).
+func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame, done func()) {
 	defer s.reqs.Done()
 	defer func() { <-s.sem }()
+	defer done()
 	defer func() {
 		if r := recover(); r != nil {
 			s.log.Error("request handler panicked; closing the connection",
@@ -376,7 +495,7 @@ func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame) {
 			s.drain()
 		}
 	}()
-	resp, err := dispatch(ctx, pollCtx, s.h.Broker, f)
+	resp, err := dispatch(ctx, pollCtx, s.h.Broker, f, s.log)
 	if err != nil {
 		resp = wire.ErrorFrame(0, err)
 	}

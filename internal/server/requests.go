@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"time"
 
@@ -20,7 +21,7 @@ type Broker interface {
 	Ack(ctx context.Context, topic, group string, items []broker.AckItem) (broker.AckResult, error)
 	Nack(ctx context.Context, req broker.NackRequest) (broker.NackResult, error)
 	Extend(ctx context.Context, topic, group string, items []broker.AckItem) (broker.ExtendResult, error)
-	Peek(ctx context.Context, topic string, from int64, limit int) ([]broker.Message, error)
+	Peek(ctx context.Context, topic string, from int64, limit int, maxBytes int64) ([]broker.Message, error)
 	ListTopics(ctx context.Context) ([]broker.TopicInfo, error)
 	TopicStats(ctx context.Context, topic string) (broker.TopicStats, error)
 	ListGroups(ctx context.Context, topic string) ([]broker.GroupInfo, error)
@@ -32,6 +33,9 @@ type Broker interface {
 	ResetGroup(ctx context.Context, topic, group string, target broker.ResetTarget) (broker.GroupInfo, error)
 	DeleteGroup(ctx context.Context, topic, group string) error
 	ReplayDLQ(ctx context.Context, topic string, limit int) (int, error)
+	// ReleaseDeliveries gives back a cancelled fetch's deliveries without
+	// using up an attempt (R-38); it is not a wire request.
+	ReleaseDeliveries(ctx context.Context, topic, group string, items []broker.AckItem) (released, notPending []int64, err error)
 }
 
 // errNotARequest is the error for a frame body a client may not send
@@ -55,7 +59,8 @@ func isRequest(f *goiv1.Frame) bool {
 // (without the request_id, which the session sets).
 // pollCtx bounds a long-poll fetch's wait: it ends when the session
 // drains, and a wait cut short that way is an empty result, not an error.
-func dispatch(ctx, pollCtx context.Context, b Broker, f *goiv1.Frame) (*goiv1.Frame, error) {
+// Both end when the client cancels the request (R-38).
+func dispatch(ctx, pollCtx context.Context, b Broker, f *goiv1.Frame, log *slog.Logger) (*goiv1.Frame, error) {
 	switch body := f.GetBody().(type) {
 	case *goiv1.Frame_Publish:
 		r := body.Publish
@@ -70,7 +75,7 @@ func dispatch(ctx, pollCtx context.Context, b Broker, f *goiv1.Frame) (*goiv1.Fr
 		return &goiv1.Frame{Body: &goiv1.Frame_PublishResult{PublishResult: &goiv1.PublishResult{Offsets: offs}}}, nil
 
 	case *goiv1.Frame_Fetch:
-		return fetch(ctx, pollCtx, b, body.Fetch)
+		return fetch(ctx, pollCtx, b, body.Fetch, log)
 
 	case *goiv1.Frame_Ack:
 		r := body.Ack
@@ -105,7 +110,7 @@ func dispatch(ctx, pollCtx context.Context, b Broker, f *goiv1.Frame) (*goiv1.Fr
 
 	case *goiv1.Frame_Peek:
 		r := body.Peek
-		msgs, err := b.Peek(ctx, r.GetTopic(), r.GetFromOffset(), int(r.GetMax()))
+		msgs, err := b.Peek(ctx, r.GetTopic(), r.GetFromOffset(), int(r.GetMax()), maxBytes(r.GetMaxBytes()))
 		if err != nil {
 			return nil, err
 		}
@@ -232,8 +237,10 @@ func dispatch(ctx, pollCtx context.Context, b Broker, f *goiv1.Frame) (*goiv1.Fr
 }
 
 // fetch runs a Fetch. A long poll cut short by a draining session returns
-// what it has (nothing), so the client gets an answer before GoAway.
-func fetch(ctx, pollCtx context.Context, b Broker, r *goiv1.Fetch) (*goiv1.Frame, error) {
+// what it has (nothing), so the client gets an answer before GoAway. A
+// fetch the client cancelled (R-38) answers cancelled; deliveries the
+// broker recorded before it saw the cancel are released first.
+func fetch(ctx, pollCtx context.Context, b Broker, r *goiv1.Fetch, log *slog.Logger) (*goiv1.Frame, error) {
 	wait, err := millis("fetch", "wait_ms", r.GetWaitMs())
 	if err != nil {
 		return nil, err
@@ -253,7 +260,14 @@ func fetch(ctx, pollCtx context.Context, b Broker, r *goiv1.Fetch) (*goiv1.Frame
 	}
 	ds, err := b.Fetch(fctx, broker.FetchRequest{
 		Topic: r.GetTopic(), Group: r.GetGroup(), Max: int(r.GetMax()), Wait: wait, Start: start,
+		MaxBytes: maxBytes(r.GetMaxBytes()),
 	})
+	if cancelRequested(ctx) {
+		if len(ds) > 0 {
+			releaseCancelled(ctx, b, r.GetTopic(), r.GetGroup(), ds, log)
+		}
+		return nil, fmt.Errorf("fetch: %w", errCancelRequested)
+	}
 	if err != nil {
 		if ctx.Err() == nil && pollCtx.Err() != nil && errors.Is(err, context.Canceled) {
 			return &goiv1.Frame{Body: &goiv1.Frame_FetchResult{FetchResult: &goiv1.FetchResult{}}}, nil
@@ -275,6 +289,27 @@ func fetch(ctx, pollCtx context.Context, b Broker, r *goiv1.Fetch) (*goiv1.Frame
 	return &goiv1.Frame{Body: &goiv1.Frame_FetchResult{FetchResult: &goiv1.FetchResult{Deliveries: out}}}, nil
 }
 
+// releaseTimeout bounds the release of a cancelled fetch's deliveries,
+// which runs after the request's context has ended.
+const releaseTimeout = 5 * time.Second
+
+// releaseCancelled gives back the deliveries of a fetch the client
+// cancelled after the broker recorded them (R-38). A failure is logged:
+// the deliveries then come back after their ack wait.
+func releaseCancelled(ctx context.Context, b Broker, topic, group string, ds []broker.Delivery, log *slog.Logger) {
+	items := make([]broker.AckItem, len(ds))
+	for i, d := range ds {
+		items[i] = broker.AckItem{Offset: d.Offset, DeliveryCount: d.DeliveryCount}
+	}
+	// The request's context has ended; keep its values (the principal).
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	if _, _, err := b.ReleaseDeliveries(rctx, topic, group, items); err != nil {
+		log.Warn("releasing a cancelled fetch's deliveries failed; they are redelivered after their ack wait",
+			"topic", topic, "group", group, "count", len(items), "error", err)
+	}
+}
+
 // maxMillis is the largest millisecond count a time.Duration holds.
 const maxMillis = math.MaxInt64 / int64(time.Millisecond)
 
@@ -286,6 +321,16 @@ func millis(op, field string, ms int64) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: %w: %s %d is out of range", op, broker.ErrInvalidArgument, field, ms)
 	}
 	return time.Duration(ms) * time.Millisecond, nil
+}
+
+// maxBytes converts a request's max_bytes (R-39) to the broker's bound.
+// The broker applies min(max_bytes, MAX_FETCH_BYTES), so a value beyond
+// int64 is the same as the largest one.
+func maxBytes(n uint64) int64 {
+	if n > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(n)
 }
 
 func ackItems(items []*goiv1.AckItem) []broker.AckItem {

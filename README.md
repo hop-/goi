@@ -20,7 +20,9 @@ Messages are stored in SQLite (pure Go, no cgo) in a data directory.
 go install github.com/hop-/goi@latest        # needs Go 1.27 or later
 ```
 
-Or build the Docker image from this repository (no published image yet):
+Release images are published to Docker Hub as `hovhannespalyan/goi` from the
+first release tag on (see `DOCKERHUB.md`). Until then, or for a local change,
+build the image from this repository:
 
 ```sh
 docker build --build-arg VERSION=v0.0.0-local -t goi .

@@ -216,9 +216,19 @@ func (s *Store) Counts(ctx context.Context, topic string) (broker.TopicCounts, e
 			return err
 		}
 		c.NextOffset = t.nextOffset
+		// The first offset is one primary-key lookup; an empty topic needs
+		// nothing more. Count and bytes have no stored totals (format 1),
+		// so they scan the topic's messages.
+		first, err := earliest(ctx, tx, t)
+		if err != nil {
+			return err
+		}
+		if first == t.nextOffset {
+			return nil
+		}
+		c.FirstOffset = first
 		err = tx.QueryRowContext(ctx,
-			`SELECT coalesce(min("offset"), 0), count(*), coalesce(sum(size), 0) FROM messages WHERE topic_id = ?`, t.id).
-			Scan(&c.FirstOffset, &c.Count, &c.Bytes)
+			`SELECT count(*), coalesce(sum(size), 0) FROM messages WHERE topic_id = ?`, t.id).Scan(&c.Count, &c.Bytes)
 		if err != nil {
 			return dbErr("counting "+topic, err)
 		}

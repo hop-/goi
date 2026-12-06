@@ -169,10 +169,44 @@ func (b *Broker) release(name string, ts *topicState) {
 	}
 }
 
+// acquireExisting is acquire for a call that needs the topic to exist.
+// When no call holds the topic's state, it first checks that the topic
+// exists, so a call on an unknown name fails with the store's not_found
+// error without allocating state. The topic can still be deleted after
+// the check; callers read it again under its lock.
+func (b *Broker) acquireExisting(ctx context.Context, name string) (*topicState, error) {
+	b.mu.Lock()
+	if ts, ok := b.topics[name]; ok {
+		ts.refs++
+		b.mu.Unlock()
+		return ts, nil
+	}
+	b.mu.Unlock()
+	if _, err := b.store.GetTopic(ctx, name); err != nil {
+		return nil, err
+	}
+	return b.acquire(name), nil
+}
+
 // lockTopic takes a topic's lock, which serializes its group-state
 // changes, and returns the function that unlocks it.
 func (b *Broker) lockTopic(name string) (unlock func()) {
-	ts := b.acquire(name)
+	return b.lockState(name, b.acquire(name))
+}
+
+// lockExisting is lockTopic for a call that needs the topic to exist
+// (acquireExisting).
+func (b *Broker) lockExisting(ctx context.Context, name string) (unlock func(), err error) {
+	ts, err := b.acquireExisting(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return b.lockState(name, ts), nil
+}
+
+// lockState locks ts, the acquired state of topic name, and returns the
+// function that unlocks and releases it.
+func (b *Broker) lockState(name string, ts *topicState) (unlock func()) {
 	ts.mu.Lock()
 	return func() {
 		ts.mu.Unlock()

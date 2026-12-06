@@ -124,8 +124,23 @@ func TestR18AutoCreate(t *testing.T) {
 			t.Errorf("Publish after a lost create race: %v", err)
 		}
 	})
+	// F-021: Publish appends first; only an append that finds no topic
+	// leads to the create and one more append. GetTopic isn't called.
+	t.Run("appends first", func(t *testing.T) {
+		e := newEnv(t)
+		e.createTopic(t, "there", broker.SettingsUpdate{})
+		e.store.methodCalls()
+		e.publish(t, "there", "x")
+		if got := e.store.methodCalls(); got["Append"] != 1 || got["GetTopic"] != 0 || got["CreateTopic"] != 0 {
+			t.Errorf("publish to an existing topic: store calls %v, want one Append", got)
+		}
+		e.publish(t, "fresh", "x")
+		if got := e.store.methodCalls(); got["Append"] != 2 || got["CreateTopic"] != 1 || got["GetTopic"] != 0 {
+			t.Errorf("publish to a missing topic: store calls %v, want Append, CreateTopic, Append", got)
+		}
+	})
 	t.Run("store errors", func(t *testing.T) {
-		for _, method := range []string{"GetTopic", "CreateTopic", "Append"} {
+		for _, method := range []string{"CreateTopic", "Append"} {
 			t.Run(method, func(t *testing.T) {
 				e := newEnv(t)
 				e.store.failOn(method, broker.ErrUnavailable)
@@ -334,7 +349,7 @@ func TestNewValidatesOptions(t *testing.T) {
 		if err != nil || len(offs) != 1 {
 			t.Fatalf("Publish = %v, %v", offs, err)
 		}
-		msgs, err := b.Peek(context.Background(), "t", 0, 1)
+		msgs, err := b.Peek(context.Background(), "t", 0, 1, 0)
 		if err != nil || len(msgs) != 1 {
 			t.Fatal(err)
 		}

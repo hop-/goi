@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/hop-/goi/internal/broker"
 )
 
 // Handler processes one delivery for Consume. Returning nil acks it;
@@ -24,25 +27,23 @@ type ConsumeOptions struct {
 	NackDelay time.Duration
 	// Start applies only when Consume creates the group.
 	Start Start
+	// MaxBytes bounds each fetch's result in bytes, like
+	// FetchOptions.MaxBytes; 0 means the server's MAX_FETCH_BYTES.
+	MaxBytes int64
 }
-
-// consumeWait is Consume's default long-poll wait: the server's cap
-// (R-11).
-const consumeWait = 30 * time.Second
 
 // settleTimeout bounds the ack or nack after a handler returns, which
 // runs even when Consume's context has ended.
 const settleTimeout = 10 * time.Second
-
-// maxFetch is the most deliveries one fetch returns (R-21).
-const maxFetch = 1000
 
 // Consume fetches deliveries of topic for group and runs handler on each,
 // up to opts.Concurrency at a time: a nil result acks the delivery, an
 // error nacks it after opts.NackDelay. It returns nil when ctx ends,
 // after the running handlers have returned and their deliveries are
 // settled, or the first fetch error otherwise (a closed client, a lost
-// connection, an unknown topic …). A delivery whose ack or nack fails
+// connection, an unknown topic …), or an error matching ErrProtocol when
+// the server returns more deliveries than asked for (the excess is nacked
+// at once). A delivery whose ack or nack fails
 // (ErrNotPending after its deadline passed, say) is left to the server's
 // redelivery.
 func (c *Client) Consume(ctx context.Context, topic, group string, handler Handler, opts ConsumeOptions) error {
@@ -52,7 +53,7 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 	n := max(opts.Concurrency, 1)
 	wait := opts.Wait
 	if wait <= 0 {
-		wait = consumeWait
+		wait = broker.MaxWait // the server's cap (R-11)
 	}
 	slots := make(chan struct{}, n)
 	var wg sync.WaitGroup
@@ -76,7 +77,10 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 				break fill
 			}
 		}
-		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: min(free, maxFetch), Wait: wait, Start: opts.Start})
+		// One fetch asks for at most MaxFetchMessages (R-21), however many
+		// slots are free.
+		limit := min(free, broker.MaxFetchMessages)
+		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: limit, Wait: wait, Start: opts.Start, MaxBytes: opts.MaxBytes})
 		if err != nil {
 			for range free {
 				<-slots
@@ -85,6 +89,12 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 				return nil
 			}
 			return fmt.Errorf("consume %s/%s: %w", topic, group, err)
+		}
+		var excess []Delivery
+		if len(ds) > limit {
+			// A server that returns more than asked for breaks R-21; the
+			// extra deliveries are given back.
+			ds, excess = ds[:limit], ds[limit:]
 		}
 		for i := len(ds); i < free; i++ {
 			<-slots // fewer deliveries than slots
@@ -95,6 +105,27 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 				c.handle(ctx, handler, d, opts.NackDelay)
 			})
 		}
+		if excess != nil {
+			c.giveBack(ctx, topic, group, excess)
+			return fmt.Errorf("consume %s/%s: %w: the server returned %d deliveries for max %d", topic, group, ErrProtocol, limit+len(excess), limit)
+		}
+	}
+}
+
+// giveBack nacks deliveries Consume can't run, without delay, so they are
+// redelivered at once, in batches no larger than a Nack takes
+// (MaxFetchMessages items). It runs even when ctx has ended.
+func (c *Client) giveBack(ctx context.Context, topic, group string, ds []Delivery) {
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	for batch := range slices.Chunk(ds, broker.MaxFetchMessages) {
+		items := make([]AckItem, len(batch))
+		for i, d := range batch {
+			items[i] = AckItem{Offset: d.Offset, DeliveryCount: d.DeliveryCount}
+		}
+		// A failure leaves them to the server's redelivery after their
+		// ack wait; Consume reports the protocol error either way.
+		_, _ = c.Nack(sctx, topic, group, items, NackOptions{})
 	}
 }
 

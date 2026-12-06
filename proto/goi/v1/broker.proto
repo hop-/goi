@@ -114,6 +114,10 @@ message Fetch {
   int64 wait_ms = 4;
   // For a new group only.
   Start start = 5;
+  // Byte bound on the result (R-39): the effective bound is
+  // min(max_bytes, MAX_FETCH_BYTES), 0 meaning MAX_FETCH_BYTES; at least one
+  // message is still returned when one is available (R-21).
+  uint64 max_bytes = 6;
 }
 
 // FetchResult holds the deliveries; empty when the wait ran out.
@@ -176,6 +180,8 @@ message Peek {
   int64 from_offset = 2;
   // 1–1,000; 0 means 1.
   uint32 max = 3;
+  // Byte bound on the result, as Fetch.max_bytes (R-39).
+  uint64 max_bytes = 4;
 }
 
 // PeekResult holds the messages read.

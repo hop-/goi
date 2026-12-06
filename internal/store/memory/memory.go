@@ -26,8 +26,13 @@ type topic struct {
 	info       broker.TopicInfo
 	nextOffset int64
 	messages   []broker.Message // ascending offsets, possibly with gaps
-	bytes      int64
-	groups     map[string]*group
+	// dead is the number of zeroed slots before messages[0] in its
+	// backing array, left by dropFirst. Every reassignment of messages
+	// must reset it (a new backing array) or adjust it (a reslice of the
+	// same array).
+	dead   int
+	bytes  int64
+	groups map[string]*group
 }
 
 type group struct {
@@ -200,7 +205,11 @@ func (t *topic) appendLocked(msgs []broker.NewMessage, now time.Time) []int64 {
 			Headers:     nm.Headers,
 			Payload:     nm.Payload,
 		})
+		c := cap(t.messages)
 		t.messages = append(t.messages, m)
+		if cap(t.messages) != c { // a new backing array: no dead prefix
+			t.dead = 0
+		}
 		t.bytes += m.Size()
 		offsets[i] = t.nextOffset
 		t.nextOffset++
@@ -468,7 +477,16 @@ func (t *topic) dropFirst(n int) int64 {
 		deleted[m.Offset] = struct{}{}
 		t.bytes -= m.Size()
 	}
-	t.messages = slices.Clone(t.messages[n:])
+	// Zero the dropped slots so their payloads can be freed, and reslice;
+	// copy into a new array only once the dead prefix passes half of the
+	// backing array, so a pass costs O(n), amortized.
+	clear(t.messages[:n])
+	t.messages = t.messages[n:]
+	t.dead += n
+	if t.dead > (t.dead+cap(t.messages))/2 {
+		t.messages = slices.Clone(t.messages)
+		t.dead = 0
+	}
 	earliest := t.earliest()
 	var dropped int64
 	for _, g := range t.groups {
@@ -521,6 +539,7 @@ func (s *Store) PurgeTopic(ctx context.Context, name string) error {
 		return err
 	}
 	t.messages = nil
+	t.dead = 0
 	t.bytes = 0
 	for _, g := range t.groups {
 		g.nextOffset = t.nextOffset

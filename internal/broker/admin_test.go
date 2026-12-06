@@ -361,7 +361,7 @@ func TestPeek(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs, err := e.b.Peek(ctx, "t", tc.from, tc.limit)
+			msgs, err := e.b.Peek(ctx, "t", tc.from, tc.limit, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -386,7 +386,7 @@ func TestPeek(t *testing.T) {
 	}
 	for _, tc := range errTests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := e.b.Peek(ctx, tc.topic, tc.from, tc.limit)
+			_, err := e.b.Peek(ctx, tc.topic, tc.from, tc.limit, 0)
 			wantCode(t, "Peek", err, tc.want)
 		})
 	}

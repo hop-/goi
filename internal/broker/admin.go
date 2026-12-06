@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // --- topic management (admin) ---
@@ -43,7 +44,10 @@ func (b *Broker) UpdateTopic(ctx context.Context, name string, upd SettingsUpdat
 	if IsDLQ(name) && upd.MaxDeliver != nil && *upd.MaxDeliver != 0 {
 		return TopicInfo{}, fmt.Errorf("%s: topic %q: %w: a dead-letter topic's max_deliver is always 0", op, name, ErrInvalidArgument)
 	}
-	unlock := b.lockTopic(name)
+	unlock, err := b.lockExisting(ctx, name)
+	if err != nil {
+		return TopicInfo{}, fmt.Errorf("%s: %w", op, err)
+	}
 	defer unlock()
 	info, err := b.store.GetTopic(ctx, name)
 	if err != nil {
@@ -103,8 +107,11 @@ func (b *Broker) adminTopic(ctx context.Context, op, name string, f func() error
 	if err := ValidateName("topic", name); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	unlock := b.lockTopic(name)
-	err := f()
+	unlock, err := b.lockExisting(ctx, name)
+	if err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	err = f()
 	unlock()
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
@@ -125,7 +132,10 @@ func (b *Broker) ResetGroup(ctx context.Context, topic, group string, target Res
 	if err := validateNames(topic, group); err != nil {
 		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
-	unlock := b.lockTopic(topic)
+	unlock, err := b.lockExisting(ctx, topic)
+	if err != nil {
+		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
+	}
 	g, err := b.store.ResetGroup(ctx, topic, group, target, b.now())
 	unlock()
 	if err != nil {
@@ -144,7 +154,10 @@ func (b *Broker) DeleteGroup(ctx context.Context, topic, group string) error {
 	if err := validateNames(topic, group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	unlock := b.lockTopic(topic)
+	unlock, err := b.lockExisting(ctx, topic)
+	if err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
 	defer unlock()
 	if err := b.store.DeleteGroup(ctx, topic, group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
@@ -178,10 +191,21 @@ func (b *Broker) ReplayDLQ(ctx context.Context, topic string, limit int) (int, e
 		return 0, fmt.Errorf("%s: %w: max %d must be 1-%d", op, ErrInvalidArgument, limit, MaxFetchMessages)
 	}
 	dlq := DLQName(topic)
+	// Both must exist; checked DLQ first, as the stores do, so a missing
+	// pair reports the DLQ. Unknown names allocate no topic state.
+	dlqTS, err := b.acquireExisting(ctx, dlq)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
+	topicTS, err := b.acquireExisting(ctx, topic)
+	if err != nil {
+		b.release(dlq, dlqTS)
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
 	// Lock order: the topic, then its DLQ. Nothing else holds two topic
 	// locks, so this can't deadlock.
-	unlock := b.lockTopic(topic)
-	unlockDLQ := b.lockTopic(dlq)
+	unlock := b.lockState(topic, topicTS)
+	unlockDLQ := b.lockState(dlq, dlqTS)
 	offsets, err := b.store.ReplayDLQ(ctx, dlq, topic, limit, b.now(), func(m Message) NewMessage {
 		return replayed(dlq, m)
 	})
@@ -212,9 +236,9 @@ func replayed(dlq string, m Message) NewMessage {
 
 // Peek returns up to limit messages of a topic from offset from (0: the
 // earliest) without touching any group (spec §4.4). limit is 1–1,000 (0
-// means 1), and the result stops at MaxFetchBytes with at least one
-// message (R-21).
-func (b *Broker) Peek(ctx context.Context, topic string, from int64, limit int) ([]Message, error) {
+// means 1), and the result stops at min(maxBytes, MaxFetchBytes) bytes
+// (maxBytes 0: MaxFetchBytes) with at least one message (R-21, R-39).
+func (b *Broker) Peek(ctx context.Context, topic string, from int64, limit int, maxBytes int64) ([]Message, error) {
 	const op = "peek"
 	if err := b.authorize(ctx, op, ActionRead, Resource{Topic: topic}); err != nil {
 		return nil, err
@@ -231,7 +255,10 @@ func (b *Broker) Peek(ctx context.Context, topic string, from int64, limit int) 
 	if from < 0 {
 		return nil, fmt.Errorf("%s: %w: from_offset %d must not be negative", op, ErrInvalidArgument, from)
 	}
-	msgs, err := b.store.ReadRange(ctx, topic, from, limit, b.opts.MaxFetchBytes)
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("%s: %w: max bytes %d must not be negative", op, ErrInvalidArgument, maxBytes)
+	}
+	msgs, err := b.store.ReadRange(ctx, topic, from, limit, b.byteBound(maxBytes))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -317,7 +344,16 @@ func (b *Broker) GroupStats(ctx context.Context, topic, group string) (GroupStat
 	if err != nil {
 		return GroupStats{}, fmt.Errorf("%s: %w", op, err)
 	}
-	now := b.now()
+	return ComputeGroupStats(g, counts, b.now()), nil
+}
+
+// ComputeGroupStats derives a group's stats from its state and its
+// topic's counts at time now: every pending entry is in flight, including
+// a released first delivery whose delivery count is 0, and it is expired
+// once its deadline is not after now; lag counts the available messages
+// at or after the group's next offset. GroupStats and goi utils stats use
+// it.
+func ComputeGroupStats(g GroupState, counts TopicCounts, now time.Time) GroupStats {
 	st := GroupStats{GroupInfo: g.Info(), AckFloor: g.AckFloor(), Pending: int64(len(g.Pending))}
 	for _, p := range g.Pending {
 		if !p.Deadline.After(now) {
@@ -329,5 +365,5 @@ func (b *Broker) GroupStats(ctx context.Context, topic, group string) (GroupStat
 		earliest = counts.NextOffset
 	}
 	st.Lag = max(counts.NextOffset-max(g.NextOffset, earliest), 0)
-	return st, nil
+	return st
 }

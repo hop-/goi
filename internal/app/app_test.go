@@ -20,6 +20,7 @@ import (
 	"github.com/hop-/goi/internal/config"
 	"github.com/hop-/goi/internal/server"
 	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/wire"
 	"github.com/quic-go/quic-go"
 )
 
@@ -123,7 +124,7 @@ func dialQUIC(t *testing.T, addr string, tc *tls.Config) quicStream {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tc = tc.Clone()
-	tc.NextProtos = []string{server.ALPN}
+	tc.NextProtos = []string{wire.ALPN}
 	conn, err := quic.DialAddr(ctx, addr, tc, nil)
 	if err != nil {
 		t.Fatal(err)

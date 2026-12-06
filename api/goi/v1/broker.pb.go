@@ -822,7 +822,11 @@ type Fetch struct {
 	// 0 returns at once; capped at 30 s.
 	WaitMs int64 `protobuf:"varint,4,opt,name=wait_ms,json=waitMs,proto3" json:"wait_ms,omitempty"`
 	// For a new group only.
-	Start         Start `protobuf:"varint,5,opt,name=start,proto3,enum=goi.v1.Start" json:"start,omitempty"`
+	Start Start `protobuf:"varint,5,opt,name=start,proto3,enum=goi.v1.Start" json:"start,omitempty"`
+	// Byte bound on the result (R-39): the effective bound is
+	// min(max_bytes, MAX_FETCH_BYTES), 0 meaning MAX_FETCH_BYTES; at least one
+	// message is still returned when one is available (R-21).
+	MaxBytes      uint64 `protobuf:"varint,6,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -890,6 +894,13 @@ func (x *Fetch) GetStart() Start {
 		return x.Start
 	}
 	return Start_START_UNSPECIFIED
+}
+
+func (x *Fetch) GetMaxBytes() uint64 {
+	if x != nil {
+		return x.MaxBytes
+	}
+	return 0
 }
 
 // FetchResult holds the deliveries; empty when the wait ran out.
@@ -1356,7 +1367,9 @@ type Peek struct {
 	Topic      string                 `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
 	FromOffset int64                  `protobuf:"varint,2,opt,name=from_offset,json=fromOffset,proto3" json:"from_offset,omitempty"`
 	// 1–1,000; 0 means 1.
-	Max           uint32 `protobuf:"varint,3,opt,name=max,proto3" json:"max,omitempty"`
+	Max uint32 `protobuf:"varint,3,opt,name=max,proto3" json:"max,omitempty"`
+	// Byte bound on the result, as Fetch.max_bytes (R-39).
+	MaxBytes      uint64 `protobuf:"varint,4,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1408,6 +1421,13 @@ func (x *Peek) GetFromOffset() int64 {
 func (x *Peek) GetMax() uint32 {
 	if x != nil {
 		return x.Max
+	}
+	return 0
+}
+
+func (x *Peek) GetMaxBytes() uint64 {
+	if x != nil {
+		return x.MaxBytes
 	}
 	return 0
 }
@@ -2385,13 +2405,14 @@ const file_goi_v1_broker_proto_rawDesc = "" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12.\n" +
 	"\bmessages\x18\x02 \x03(\v2\x12.goi.v1.NewMessageR\bmessages\")\n" +
 	"\rPublishResult\x12\x18\n" +
-	"\aoffsets\x18\x01 \x03(\x03R\aoffsets\"\x83\x01\n" +
+	"\aoffsets\x18\x01 \x03(\x03R\aoffsets\"\xa0\x01\n" +
 	"\x05Fetch\x12\x14\n" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12\x14\n" +
 	"\x05group\x18\x02 \x01(\tR\x05group\x12\x10\n" +
 	"\x03max\x18\x03 \x01(\rR\x03max\x12\x17\n" +
 	"\await_ms\x18\x04 \x01(\x03R\x06waitMs\x12#\n" +
-	"\x05start\x18\x05 \x01(\x0e2\r.goi.v1.StartR\x05start\"?\n" +
+	"\x05start\x18\x05 \x01(\x0e2\r.goi.v1.StartR\x05start\x12\x1b\n" +
+	"\tmax_bytes\x18\x06 \x01(\x04R\bmaxBytes\"?\n" +
 	"\vFetchResult\x120\n" +
 	"\n" +
 	"deliveries\x18\x01 \x03(\v2\x10.goi.v1.DeliveryR\n" +
@@ -2426,12 +2447,13 @@ const file_goi_v1_broker_proto_rawDesc = "" +
 	"\fExtendResult\x12\x1a\n" +
 	"\bextended\x18\x01 \x03(\x03R\bextended\x12\x1f\n" +
 	"\vnot_pending\x18\x02 \x03(\x03R\n" +
-	"notPending\"O\n" +
+	"notPending\"l\n" +
 	"\x04Peek\x12\x14\n" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12\x1f\n" +
 	"\vfrom_offset\x18\x02 \x01(\x03R\n" +
 	"fromOffset\x12\x10\n" +
-	"\x03max\x18\x03 \x01(\rR\x03max\"9\n" +
+	"\x03max\x18\x03 \x01(\rR\x03max\x12\x1b\n" +
+	"\tmax_bytes\x18\x04 \x01(\x04R\bmaxBytes\"9\n" +
 	"\n" +
 	"PeekResult\x12+\n" +
 	"\bmessages\x18\x01 \x03(\v2\x0f.goi.v1.MessageR\bmessages\"\f\n" +
