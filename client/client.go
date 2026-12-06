@@ -61,19 +61,20 @@ type Client struct {
 	out  chan *goiv1.Frame // requests for the writer
 	ctrl chan *goiv1.Frame // Pong answers for the writer
 
-	mu        sync.Mutex
-	nextID    uint64
-	pending   map[uint64]chan result // nil once the connection has ended
-	abandoned map[uint64]lateFetch   // fetches whose caller gave up; a late answer is released (R-38)
-	cancelQ   []uint64               // Cancel frames for the writer (R-38)
-	cancelSig chan struct{}          // signals cancelQ to the writer
-	closing   bool
-	goAway    *goiv1.GoAway
-	err       error         // why the connection ended
-	drained   chan struct{} // closed when pending empties during Shutdown
-	sending   int           // registered requests not yet handed to the writer (or given up)
-	handedOff chan struct{} // closed when sending reaches 0 during Shutdown
-	lastRead  atomic.Int64  // unix nanoseconds of the last frame read
+	mu         sync.Mutex
+	nextID     uint64
+	pending    map[uint64]chan result // nil once the connection has ended
+	abandoned  map[uint64]lateFetch   // fetches whose caller gave up; a late answer is released (R-38)
+	cancelQ    []uint64               // Cancel frames for the writer (R-38)
+	cancelSig  chan struct{}          // signals cancelQ to the writer
+	closing    bool
+	goAway     *goiv1.GoAway
+	err        error         // why the connection ended
+	drained    chan struct{} // closed when pending empties during Shutdown
+	sending    int           // registered requests not yet handed to the writer (or given up)
+	handedOff  chan struct{} // closed during Shutdown once nothing more is to be sent (checkHandedOffLocked)
+	halfClosed bool          // handedOff is closed: nothing more is sent
+	lastRead   atomic.Int64  // unix nanoseconds of the last frame read
 
 	closeWrite chan struct{} // closed by Shutdown: half-close and stop writing
 	readerDone chan struct{} // closed when the connection has ended
@@ -205,7 +206,9 @@ func (c *Client) Close() error {
 }
 
 // Shutdown closes the client gracefully. New calls fail with ErrClosed at
-// once. The client then half-closes the connection, so the server
+// once. Fetches whose callers gave up are answered first, so deliveries
+// that still arrive for them are given back (R-38). The client then
+// half-closes the connection, so the server
 // finishes the requests in flight; long polls (Fetch with Wait) end early
 // with no deliveries. Shutdown waits for every outstanding response, or
 // for ctx to end, then closes the connection (and, for QUIC, the QUIC
@@ -272,7 +275,6 @@ func (c *Client) do(ctx context.Context, f *goiv1.Frame) (*goiv1.Frame, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ch := make(chan result, 1)
 	c.mu.Lock()
 	switch {
 	case c.err != nil:
@@ -287,13 +289,27 @@ func (c *Client) do(ctx context.Context, f *goiv1.Frame) (*goiv1.Frame, error) {
 		c.mu.Unlock()
 		return nil, err
 	}
-	c.nextID++
-	id := c.nextID
-	c.pending[id] = ch
-	c.sending++
+	ch := c.registerLocked(f)
 	c.mu.Unlock()
+	return c.exchange(ctx, f, ch)
+}
 
-	f.RequestId = id
+// registerLocked gives f a request ID, registers it as pending and counts
+// it as on its way to the writer; exchange then hands it over. c.mu must
+// be held, and the connection must not have ended.
+func (c *Client) registerLocked(f *goiv1.Frame) chan result {
+	ch := make(chan result, 1)
+	c.nextID++
+	f.RequestId = c.nextID
+	c.pending[f.RequestId] = ch
+	c.sending++
+	return ch
+}
+
+// exchange hands a registered request to the writer and waits for its
+// answer; see do.
+func (c *Client) exchange(ctx context.Context, f *goiv1.Frame, ch chan result) (*goiv1.Frame, error) {
+	id := f.GetRequestId()
 	select {
 	case c.out <- f:
 		c.handOffDone()
@@ -355,28 +371,43 @@ func (c *Client) abandon(id uint64, f *goiv1.Frame, ch chan result) {
 	// doesn't block for long and never misses it.
 	r := <-ch
 	if fetch != nil && r.err == nil {
-		c.releaseLate(lateFetch{topic: fetch.GetTopic(), group: fetch.GetGroup()}, r.f.GetFetchResult())
+		c.mu.Lock()
+		release := c.releaseLocked(lateFetch{topic: fetch.GetTopic(), group: fetch.GetGroup()}, r.f.GetFetchResult())
+		c.mu.Unlock()
+		release()
 	}
 }
 
-// releaseLate gives back the deliveries of a FetchResult whose caller had
+// releaseLocked registers the give-back of a FetchResult whose caller had
 // stopped waiting (R-38): a Nack without delay naming each delivery's
-// attempt, sent on its own goroutine, bounded by settleTimeout. A failure
-// leaves the deliveries to the server's redelivery after their ack wait.
-func (c *Client) releaseLate(lf lateFetch, r *goiv1.FetchResult) {
-	if len(r.GetDeliveries()) == 0 {
-		return
+// attempt. The returned func sends it on its own goroutine, bounded by
+// settleTimeout; call it after unlocking. A failure leaves the deliveries
+// to the server's redelivery after their ack wait.
+//
+// The Nack is registered under the same lock that saw the answer, so
+// Shutdown, which waits for abandoned fetches and registered requests
+// before its half-close, sends it before the half-close: unlike other
+// calls it is accepted while the client closes (F-006). After the
+// server's GoAway it isn't sent: the server reads nothing more (R-26).
+// c.mu must be held.
+func (c *Client) releaseLocked(lf lateFetch, r *goiv1.FetchResult) func() {
+	if len(r.GetDeliveries()) == 0 || c.err != nil || c.pending == nil || c.goAway != nil || c.halfClosed {
+		return func() {}
 	}
-	items := make([]AckItem, len(r.GetDeliveries()))
+	items := make([]*goiv1.AckItem, len(r.GetDeliveries()))
 	for i, d := range r.GetDeliveries() {
-		items[i] = AckItem{Offset: d.GetOffset(), DeliveryCount: int(d.GetDeliveryCount())}
+		items[i] = &goiv1.AckItem{Offset: d.GetOffset(), DeliveryCount: d.GetDeliveryCount()}
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
-		defer cancel()
-		// Best effort (see above); there is no caller to report to.
-		_, _ = c.Nack(ctx, lf.topic, lf.group, items, NackOptions{})
-	}()
+	f := &goiv1.Frame{Body: &goiv1.Frame_Nack{Nack: &goiv1.Nack{Topic: lf.topic, Group: lf.group, Items: items}}}
+	ch := c.registerLocked(f)
+	return func() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
+			defer cancel()
+			// Best effort (see above); there is no caller to report to.
+			_, _ = c.exchange(ctx, f, ch)
+		}()
+	}
 }
 
 // forget drops a request that was never sent.
@@ -406,21 +437,23 @@ func (c *Client) endLocked(id uint64) (ch chan result, ok, last bool) {
 
 // answer delivers a response to its request and reports whether the
 // connection should now close (after GoAway, once nothing is
-// outstanding).
+// outstanding). A late FetchResult for an abandoned fetch is given back.
 func (c *Client) answer(id uint64, r result) bool {
 	c.mu.Lock()
 	ch, ok, done := c.endLocked(id)
-	lf, late := c.abandoned[id]
-	if late {
+	release := func() {}
+	if lf, late := c.abandoned[id]; late {
 		delete(c.abandoned, id)
+		if r.err == nil {
+			release = c.releaseLocked(lf, r.f.GetFetchResult())
+		}
+		c.checkHandedOffLocked()
 	}
 	c.mu.Unlock()
 	if ok {
 		ch <- r // buffered; never blocks
 	}
-	if late && r.err == nil {
-		c.releaseLate(lf, r.f.GetFetchResult())
-	}
+	release()
 	return done
 }
 
@@ -446,17 +479,17 @@ func (c *Client) handOffDone() {
 	c.mu.Unlock()
 }
 
-// checkHandedOffLocked closes handedOff when Shutdown waits and no
-// registered request is still on its way to the writer. c.mu must be held.
+// checkHandedOffLocked closes handedOff when Shutdown waits, no
+// registered request is still on its way to the writer, and no abandoned
+// fetch still waits for its answer (whose give-back Nack must go out
+// before the half-close, F-006). From then on nothing more is sent.
+// c.mu must be held.
 func (c *Client) checkHandedOffLocked() {
-	if c.handedOff == nil || c.sending != 0 {
+	if c.handedOff == nil || c.sending != 0 || len(c.abandoned) != 0 || c.halfClosed {
 		return
 	}
-	select {
-	case <-c.handedOff:
-	default:
-		close(c.handedOff)
-	}
+	c.halfClosed = true
+	close(c.handedOff)
 }
 
 // closeConnection closes the connection once. Only the call that closed
@@ -488,6 +521,7 @@ func (c *Client) fail(cause error) {
 	c.abandoned = nil
 	c.cancelQ = nil
 	c.checkDrainedLocked()
+	c.checkHandedOffLocked()
 	c.mu.Unlock()
 	for _, ch := range pending {
 		ch <- result{err: err}

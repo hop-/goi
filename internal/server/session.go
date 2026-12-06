@@ -378,6 +378,7 @@ func (s *session) drain() {
 // readLoop reads frames until the connection ends or the session drains,
 // answering pings and starting a goroutine per request.
 func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
+	var parked chan struct{} // closed when the request waiting for a slot starts or ends
 	for {
 		if err := s.conn.SetReadDeadline(time.Now().Add(s.idle)); err != nil {
 			return endClosed, err
@@ -422,22 +423,55 @@ func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
 			}))
 			continue
 		}
-		// R-24: beyond MaxInflight, stop reading until a request finishes.
-		select {
-		case s.sem <- struct{}{}:
-		case <-s.drainCh:
-			return endDrain, nil
+		// R-24: beyond MaxInflight a request waits for a slot. One request
+		// waits on its own goroutine while the reader goes on reading, so
+		// control frames behind it (Ping, Cancel) are still handled
+		// (F-005); the next request waits for that one to start, and the
+		// reader stops reading until then. At most one request read
+		// beyond the limit is held, and every control frame is handled
+		// inline, so reading on can't grow memory.
+		if parked != nil {
+			select {
+			case <-parked:
+				parked = nil
+			case <-s.drainCh:
+				return endDrain, nil
+			}
 		}
 		s.reqs.Add(1)
 		// Tracked before the next frame is read, so a Cancel right after
-		// the request finds it.
+		// the request finds it, even while it waits for a slot.
 		ctx, poll, done := s.track(f.GetRequestId(), reqCtx, pollCtx)
-		go s.serveRequest(ctx, poll, f, done)
+		select {
+		case s.sem <- struct{}{}:
+			go s.serveRequest(ctx, poll, f, done)
+		default:
+			parked = make(chan struct{})
+			go s.waitForSlot(ctx, poll, f, done, parked)
+		}
+	}
+}
+
+// waitForSlot runs a request read beyond MaxInflight once a slot frees,
+// closing started when it no longer waits. A request whose context ends
+// first (the client's Cancel, or the session ending) never runs: it is
+// answered cancelled without taking a slot.
+func (s *session) waitForSlot(ctx, pollCtx context.Context, f *goiv1.Frame, done func(), started chan<- struct{}) {
+	select {
+	case s.sem <- struct{}{}:
+		close(started)
+		s.serveRequest(ctx, pollCtx, f, done)
+	case <-ctx.Done():
+		close(started)
+		defer s.reqs.Done()
+		defer done()
+		s.send(wire.ErrorFrame(f.GetRequestId(), fmt.Errorf("%s: %w", wire.BodyName(f), context.Cause(ctx))))
 	}
 }
 
 // serveRequest runs one request and queues its response, then calls
-// done. A panic answers internal and ends only this connection (R-27).
+// done and frees its slot. A panic answers internal and ends only this
+// connection (R-27).
 func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame, done func()) {
 	defer s.reqs.Done()
 	defer func() { <-s.sem }()
