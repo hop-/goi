@@ -10,8 +10,8 @@ spec (outside the repo); [TESTING.md](../TESTING.md) maps each rule to its tests
 
 | File | Contents |
 | --- | --- |
-| `broker.go` | `Broker`, `New(store, clock, auth, Options)`, `Options`/`DefaultOptions`, limits `MaxWait` (30 s), `MaxBatchSize` and `MaxFetchMessages` (1000), per-topic state (`acquire`/`release`, `lockTopic`, `signal`), `validateSettings` |
-| `delivery.go` | `Publish`, `Fetch` (`checkFetch`, `fetchOnce`), `Ack`, `Nack`, `Extend` (`updatePending`) |
+| `broker.go` | `Broker`, `New(store, clock, auth, Options)`, `Options`/`DefaultOptions`, limits `MaxWait` (30 s), `MaxBatchSize` and `MaxFetchMessages` (1000), per-topic state (`acquire`/`acquireExisting`/`release`, `lockTopic`/`lockExisting`, `signal`), `validateSettings` |
+| `delivery.go` | `Publish`, `Fetch` (`checkFetch`, `fetchOnce`), `Ack`, `Nack`, `Extend`, `ReleaseDeliveries` (`checkPending`, `lockGroup` → `lockedGroup`) |
 | `wait.go` | Long polls: topic notifier `wait`, `fetchWait` |
 | `admin.go` | `CreateTopic`, `UpdateTopic`, `DeleteTopic`, `PurgeTopic`, `ResetGroup`, `DeleteGroup`, `ReplayDLQ`, `Peek`, `ListTopics`, `TopicStats`, `ListGroups`, `GroupStats` |
 | `retention.go` | `Run(ctx)` (retention loop on the caller's goroutine), `retain` |
@@ -49,7 +49,7 @@ spec (outside the repo); [TESTING.md](../TESTING.md) maps each rule to its tests
   a publish between check and wait is never missed), then waits for a signal (publish, nack,
   reset, replay, delete, purge), the group's earliest pending deadline (clock timer), the wait
   (capped at `MaxWait`), or ctx. It never polls the store.
-- **Ack / Nack / Extend** (`updatePending`): items are `AckItem{Offset, DeliveryCount}`; an item
+- **Ack / Nack / Extend** (`lockedGroup`): items are `AckItem{Offset, DeliveryCount}`; an item
   matches when the offset is pending and `DeliveryCount` is 0 (any attempt; `AnyAttempt(offsets...)` builds such items) or the current
   attempt. Non-matching items are returned in `NotPending`, not as an error (R-5). Nack makes the
   message due after `Delay`, or dead-letters it with `DeadLetter` (R-6); Extend resets the

@@ -43,7 +43,10 @@ func (b *Broker) UpdateTopic(ctx context.Context, name string, upd SettingsUpdat
 	if IsDLQ(name) && upd.MaxDeliver != nil && *upd.MaxDeliver != 0 {
 		return TopicInfo{}, fmt.Errorf("%s: topic %q: %w: a dead-letter topic's max_deliver is always 0", op, name, ErrInvalidArgument)
 	}
-	unlock := b.lockTopic(name)
+	unlock, err := b.lockExisting(ctx, name)
+	if err != nil {
+		return TopicInfo{}, fmt.Errorf("%s: %w", op, err)
+	}
 	defer unlock()
 	info, err := b.store.GetTopic(ctx, name)
 	if err != nil {
@@ -103,8 +106,11 @@ func (b *Broker) adminTopic(ctx context.Context, op, name string, f func() error
 	if err := ValidateName("topic", name); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	unlock := b.lockTopic(name)
-	err := f()
+	unlock, err := b.lockExisting(ctx, name)
+	if err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	err = f()
 	unlock()
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
@@ -125,7 +131,10 @@ func (b *Broker) ResetGroup(ctx context.Context, topic, group string, target Res
 	if err := validateNames(topic, group); err != nil {
 		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
-	unlock := b.lockTopic(topic)
+	unlock, err := b.lockExisting(ctx, topic)
+	if err != nil {
+		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
+	}
 	g, err := b.store.ResetGroup(ctx, topic, group, target, b.now())
 	unlock()
 	if err != nil {
@@ -144,7 +153,10 @@ func (b *Broker) DeleteGroup(ctx context.Context, topic, group string) error {
 	if err := validateNames(topic, group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	unlock := b.lockTopic(topic)
+	unlock, err := b.lockExisting(ctx, topic)
+	if err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
 	defer unlock()
 	if err := b.store.DeleteGroup(ctx, topic, group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)

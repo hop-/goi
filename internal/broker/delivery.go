@@ -24,10 +24,14 @@ func (b *Broker) Publish(ctx context.Context, topic string, msgs []NewMessage) (
 	if err := b.checkBatch(msgs); err != nil {
 		return nil, fmt.Errorf("%s: topic %q: %w", op, topic, err)
 	}
-	if err := b.ensureTopic(ctx, topic); err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
-	}
+	// Append first: a missing topic is the rare case, so it costs the
+	// create and a second append, and an existing one costs nothing extra.
 	offsets, err := b.store.Append(ctx, topic, msgs, b.now())
+	if errors.Is(err, ErrNotFound) {
+		if err = b.createForPublish(ctx, topic, err); err == nil {
+			offsets, err = b.store.Append(ctx, topic, msgs, b.now())
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -57,17 +61,15 @@ func (b *Broker) checkBatch(msgs []NewMessage) error {
 	return nil
 }
 
-// ensureTopic makes sure a topic exists for a publish (R-18).
-func (b *Broker) ensureTopic(ctx context.Context, topic string) error {
-	_, err := b.store.GetTopic(ctx, topic)
-	if !errors.Is(err, ErrNotFound) {
-		return err
-	}
+// createForPublish creates a topic a publish found missing (R-18), or
+// returns notFound, the append's error, with a hint when it may not
+// create it. A topic created meanwhile by another call is fine.
+func (b *Broker) createForPublish(ctx context.Context, topic string, notFound error) error {
 	if !b.opts.AutoCreateTopics {
-		return fmt.Errorf("%w; hint: create it first (AUTO_CREATE_TOPICS is off)", err)
+		return fmt.Errorf("%w; hint: create it first (AUTO_CREATE_TOPICS is off)", notFound)
 	}
 	if IsDLQ(topic) {
-		return fmt.Errorf("%w; hint: dead-letter topics are created by dead-lettering, not by publishing", err)
+		return fmt.Errorf("%w; hint: dead-letter topics are created by dead-lettering, not by publishing", notFound)
 	}
 	if _, err := b.store.CreateTopic(ctx, topic, b.opts.Defaults, b.now()); err != nil && !errors.Is(err, ErrAlreadyExists) {
 		return err
@@ -126,9 +128,10 @@ func checkFetch(req FetchRequest) (int, error) {
 }
 
 // fetchOnce runs one fetch attempt for req (at most limit deliveries)
-// under the topic lock and persists its changes in one store call. It also returns the group's earliest pending
-// deadline after the fetch (zero when nothing is pending), the next time
-// an expiry could make a message available.
+// under the topic lock and persists its changes in one store call. It
+// also returns the group's earliest pending deadline after the fetch
+// (zero when nothing is pending), the next time an expiry could make a
+// message available.
 func (b *Broker) fetchOnce(ctx context.Context, req FetchRequest, limit int) ([]Delivery, time.Time, error) {
 	topic, group := req.Topic, req.Group
 	unlock := b.lockTopic(topic)
@@ -319,12 +322,20 @@ func (b *Broker) deadLetter(c *GroupChange, m Message, group, reason string) {
 // leave the pending entry untouched.
 func (b *Broker) Ack(ctx context.Context, topic, group string, items []AckItem) (AckResult, error) {
 	const op = "ack"
-	var res AckResult
-	err := b.updatePending(ctx, op, topic, group, items, nil, func(c *GroupChange, off int64, _ PendingEntry, _ time.Duration) {
-		c.Remove = append(c.Remove, off)
-		res.Acked = append(res.Acked, off)
-	}, &res.NotPending)
+	if err := b.checkPending(ctx, op, topic, group); err != nil {
+		return AckResult{}, err
+	}
+	lg, err := b.lockGroup(ctx, op, topic, group, items)
 	if err != nil {
+		return AckResult{}, err
+	}
+	defer lg.unlock()
+	var res AckResult
+	for _, off := range lg.match(items, &res.NotPending) {
+		lg.change.Remove = append(lg.change.Remove, off)
+		res.Acked = append(res.Acked, off)
+	}
+	if err := lg.commit(ctx); err != nil {
 		return AckResult{}, err
 	}
 	return res, nil
@@ -335,48 +346,35 @@ func (b *Broker) Ack(ctx context.Context, topic, group string, items []AckItem) 
 // req.DeadLetter (R-8). Items that don't match are reported in NotPending.
 func (b *Broker) Nack(ctx context.Context, req NackRequest) (NackResult, error) {
 	const op = "nack"
-	check := func() error {
-		if req.Delay < 0 {
-			return fmt.Errorf("%w: delay %s must not be negative", ErrInvalidArgument, req.Delay)
-		}
-		if req.DeadLetter && IsDLQ(req.Topic) {
-			return fmt.Errorf("topic %q: %w: a dead-letter topic has no dead-letter topic of its own", req.Topic, ErrInvalidArgument)
-		}
-		return nil
+	if err := b.checkPending(ctx, op, req.Topic, req.Group); err != nil {
+		return NackResult{}, err
 	}
-	var res NackResult
-	var dead []int64
-	err := b.updatePending(ctx, op, req.Topic, req.Group, req.Items, check, func(c *GroupChange, off int64, p PendingEntry, _ time.Duration) {
-		if req.DeadLetter {
-			dead = append(dead, off)
-			return
-		}
-		p.Deadline = c.Now.Add(req.Delay)
-		c.Set[off] = p
-		res.Nacked = append(res.Nacked, off)
-	}, &res.NotPending, func(ctx context.Context, c *GroupChange) error {
-		if len(dead) == 0 {
-			return nil
-		}
-		msgs, err := b.store.ReadMessages(ctx, req.Topic, dead)
-		if err != nil {
-			return err
-		}
-		found := make(map[int64]bool, len(msgs))
-		for _, m := range msgs {
-			found[m.Offset] = true
-			b.deadLetter(c, m, req.Group, ReasonNack)
-			res.Nacked = append(res.Nacked, m.Offset)
-		}
-		for _, off := range dead {
-			if !found[off] { // removed by retention: nothing left to dead-letter
-				c.Remove = append(c.Remove, off)
-				res.NotPending = append(res.NotPending, off)
-			}
-		}
-		return nil
-	})
+	if req.Delay < 0 {
+		return NackResult{}, fmt.Errorf("%s: %w: delay %s must not be negative", op, ErrInvalidArgument, req.Delay)
+	}
+	if req.DeadLetter && IsDLQ(req.Topic) {
+		return NackResult{}, fmt.Errorf("%s: topic %q: %w: a dead-letter topic has no dead-letter topic of its own", op, req.Topic, ErrInvalidArgument)
+	}
+	lg, err := b.lockGroup(ctx, op, req.Topic, req.Group, req.Items)
 	if err != nil {
+		return NackResult{}, err
+	}
+	defer lg.unlock()
+	var res NackResult
+	matched := lg.match(req.Items, &res.NotPending)
+	if req.DeadLetter {
+		if err := b.deadLetterNacked(ctx, lg, matched, &res); err != nil {
+			return NackResult{}, fmt.Errorf("%s: %w", op, err)
+		}
+	} else {
+		for _, off := range matched {
+			p := lg.group.Pending[off]
+			p.Deadline = lg.change.Now.Add(req.Delay)
+			lg.change.Set[off] = p
+			res.Nacked = append(res.Nacked, off)
+		}
+	}
+	if err := lg.commit(ctx); err != nil {
 		return NackResult{}, err
 	}
 	slices.Sort(res.Nacked)
@@ -387,21 +385,57 @@ func (b *Broker) Nack(ctx context.Context, req NackRequest) (NackResult, error) 
 	return res, nil
 }
 
+// deadLetterNacked adds the dead-lettering of the matched offsets of a
+// Nack with DeadLetter to lg's change set; an offset retention removed
+// meanwhile has nothing left to dead-letter, so it only leaves pending and
+// is reported in NotPending.
+func (b *Broker) deadLetterNacked(ctx context.Context, lg *lockedGroup, offsets []int64, res *NackResult) error {
+	if len(offsets) == 0 {
+		return nil
+	}
+	msgs, err := b.store.ReadMessages(ctx, lg.change.Topic, offsets)
+	if err != nil {
+		return err
+	}
+	found := make(map[int64]bool, len(msgs))
+	for _, m := range msgs {
+		found[m.Offset] = true
+		b.deadLetter(&lg.change, m, lg.change.Group, ReasonNack)
+		res.Nacked = append(res.Nacked, m.Offset)
+	}
+	for _, off := range offsets {
+		if !found[off] {
+			lg.change.Remove = append(lg.change.Remove, off)
+			res.NotPending = append(res.NotPending, off)
+		}
+	}
+	return nil
+}
+
 // Extend resets the deadline of the matching in-flight items (R-5's
 // matching rule) to now + ack_wait without changing their delivery count
 // (R-7). Items that don't match are reported in NotPending.
 func (b *Broker) Extend(ctx context.Context, topic, group string, items []AckItem) (ExtendResult, error) {
 	const op = "extend"
+	if err := b.checkPending(ctx, op, topic, group); err != nil {
+		return ExtendResult{}, err
+	}
+	lg, err := b.lockGroup(ctx, op, topic, group, items)
+	if err != nil {
+		return ExtendResult{}, err
+	}
+	defer lg.unlock()
 	var res ExtendResult
 	earlier := false
-	err := b.updatePending(ctx, op, topic, group, items, nil, func(c *GroupChange, off int64, p PendingEntry, ackWait time.Duration) {
-		d := c.Now.Add(ackWait)
+	d := lg.change.Now.Add(lg.info.Settings.AckWait)
+	for _, off := range lg.match(items, &res.NotPending) {
+		p := lg.group.Pending[off]
 		earlier = earlier || d.Before(p.Deadline)
 		p.Deadline = d
-		c.Set[off] = p
+		lg.change.Set[off] = p
 		res.Extended = append(res.Extended, off)
-	}, &res.NotPending)
-	if err != nil {
+	}
+	if err := lg.commit(ctx); err != nil {
 		return ExtendResult{}, err
 	}
 	if earlier {
@@ -423,21 +457,27 @@ func (b *Broker) Extend(ctx context.Context, topic, group string, items []AckIte
 // offsets are returned sorted; the others are in notPending.
 func (b *Broker) ReleaseDeliveries(ctx context.Context, topic, group string, items []AckItem) (released, notPending []int64, err error) {
 	const op = "release"
-	check := func() error {
-		for _, it := range items {
-			if it.DeliveryCount < 1 {
-				return fmt.Errorf("%w: offset %d: a release names an attempt; delivery_count %d must be at least 1", ErrInvalidArgument, it.Offset, it.DeliveryCount)
-			}
-		}
-		return nil
+	if err := b.checkPending(ctx, op, topic, group); err != nil {
+		return nil, nil, err
 	}
-	err = b.updatePending(ctx, op, topic, group, items, check, func(c *GroupChange, off int64, p PendingEntry, _ time.Duration) {
-		p.DeliveryCount--
-		p.Deadline = c.Now
-		c.Set[off] = p
-		released = append(released, off)
-	}, &notPending)
+	for _, it := range items {
+		if it.DeliveryCount < 1 {
+			return nil, nil, fmt.Errorf("%s: %w: offset %d: a release names an attempt; delivery_count %d must be at least 1", op, ErrInvalidArgument, it.Offset, it.DeliveryCount)
+		}
+	}
+	lg, err := b.lockGroup(ctx, op, topic, group, items)
 	if err != nil {
+		return nil, nil, err
+	}
+	defer lg.unlock()
+	for _, off := range lg.match(items, &notPending) {
+		p := lg.group.Pending[off]
+		p.DeliveryCount--
+		p.Deadline = lg.change.Now
+		lg.change.Set[off] = p
+		released = append(released, off)
+	}
+	if err := lg.commit(ctx); err != nil {
 		return nil, nil, err
 	}
 	if len(released) > 0 {
@@ -446,20 +486,10 @@ func (b *Broker) ReleaseDeliveries(ctx context.Context, topic, group string, ite
 	return released, notPending, nil
 }
 
-// updatePending is the shared body of Ack, Nack, Extend and
-// ReleaseDeliveries: it checks
-// the request (names, items, then the optional check), then, under the
-// topic lock, calls each for every distinct offset whose items match its
-// current attempt (R-5), in ascending order, collects the others in
-// notPending, runs the optional finish step, and persists the change in
-// one store call.
-func (b *Broker) updatePending(
-	ctx context.Context, op, topic, group string, items []AckItem,
-	check func() error,
-	each func(c *GroupChange, off int64, p PendingEntry, ackWait time.Duration),
-	notPending *[]int64,
-	finish ...func(ctx context.Context, c *GroupChange) error,
-) error {
+// checkPending is the first check of Ack, Nack, Extend and
+// ReleaseDeliveries: the caller may consume from the group, and both names
+// are valid. Each operation's own checks follow it, then lockGroup.
+func (b *Broker) checkPending(ctx context.Context, op, topic, group string) error {
 	if err := b.authorize(ctx, op, ActionConsume, Resource{Topic: topic, Group: group}); err != nil {
 		return err
 	}
@@ -469,41 +499,62 @@ func (b *Broker) updatePending(
 	if err := ValidateName("group", group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	if check != nil {
-		if err := check(); err != nil {
-			return fmt.Errorf("%s: %w", op, err)
-		}
-	}
+	return nil
+}
+
+// lockedGroup is a group read under its topic's lock, with an empty change
+// set to fill and persist with commit. The holder must call unlock.
+type lockedGroup struct {
+	b      *Broker
+	op     string
+	info   TopicInfo
+	group  GroupState
+	change GroupChange
+	unlock func()
+}
+
+// lockGroup checks items (count and delivery counts), takes the topic's
+// lock and reads the topic and the group. On an error nothing stays
+// locked.
+func (b *Broker) lockGroup(ctx context.Context, op, topic, group string, items []AckItem) (_ *lockedGroup, err error) {
 	if len(items) > MaxFetchMessages {
-		return fmt.Errorf("%s: %w: %d items; the limit is %d", op, ErrLimitExceeded, len(items), MaxFetchMessages)
+		return nil, fmt.Errorf("%s: %w: %d items; the limit is %d", op, ErrLimitExceeded, len(items), MaxFetchMessages)
 	}
 	for _, it := range items {
 		if it.DeliveryCount < 0 {
-			return fmt.Errorf("%s: %w: offset %d: delivery_count %d must not be negative", op, ErrInvalidArgument, it.Offset, it.DeliveryCount)
+			return nil, fmt.Errorf("%s: %w: offset %d: delivery_count %d must not be negative", op, ErrInvalidArgument, it.Offset, it.DeliveryCount)
 		}
 	}
-	unlock := b.lockTopic(topic)
-	defer unlock()
-
+	unlock, err := b.lockExisting(ctx, topic)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	defer func() {
+		if err != nil {
+			unlock()
+		}
+	}()
 	info, err := b.store.GetTopic(ctx, topic)
 	if err != nil {
-		return fmt.Errorf("%s: %w", op, err)
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	g, err := b.store.GetGroup(ctx, topic, group)
 	if err != nil {
-		return fmt.Errorf("%s: %w", op, err)
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	change := b.newChange(topic, group, b.now())
-	for _, off := range matchItems(items, g.Pending, notPending) {
-		each(&change, off, g.Pending[off], info.Settings.AckWait)
-	}
-	for _, f := range finish {
-		if err := f(ctx, &change); err != nil {
-			return fmt.Errorf("%s: %w", op, err)
-		}
-	}
-	if err := b.apply(ctx, change); err != nil {
-		return fmt.Errorf("%s: %w", op, err)
+	return &lockedGroup{b: b, op: op, info: info, group: g, change: b.newChange(topic, group, b.now()), unlock: unlock}, nil
+}
+
+// match returns, in ascending order, the distinct offsets of items that
+// match their current attempt (R-5) and appends the others to notPending.
+func (lg *lockedGroup) match(items []AckItem, notPending *[]int64) []int64 {
+	return matchItems(items, lg.group.Pending, notPending)
+}
+
+// commit persists lg's change set in one store call.
+func (lg *lockedGroup) commit(ctx context.Context) error {
+	if err := lg.b.apply(ctx, lg.change); err != nil {
+		return fmt.Errorf("%s: %w", lg.op, err)
 	}
 	return nil
 }

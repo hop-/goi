@@ -71,9 +71,6 @@ type BrokerBackend struct {
 
 var _ Backend = BrokerBackend{}
 
-// errNotFound is the sentinel of not_found errors from either backend.
-var errNotFound = broker.ErrNotFound
-
 // Broker constants the tools apply.
 const (
 	StartEarliest    = broker.StartEarliest

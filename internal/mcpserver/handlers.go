@@ -145,7 +145,7 @@ func (s *Server) listTopics(ctx context.Context, _ *mcp.CallToolRequest, _ ListT
 	out := ListTopicsOutput{Topics: make([]TopicSummary, 0, len(topics))}
 	for _, t := range topics {
 		st, err := s.backend.TopicStats(ctx, t.Name)
-		if errors.Is(err, errNotFound) {
+		if errors.Is(err, broker.ErrNotFound) {
 			continue // deleted since it was listed
 		}
 		if err != nil {
@@ -340,7 +340,7 @@ func (s *Server) listGroups(ctx context.Context, _ *mcp.CallToolRequest, in Topi
 	out := ListGroupsOutput{Groups: make([]GroupSummary, 0, len(groups))}
 	for _, g := range groups {
 		st, err := s.backend.GroupStats(ctx, in.Topic, g.Name)
-		if errors.Is(err, errNotFound) {
+		if errors.Is(err, broker.ErrNotFound) {
 			continue // deleted since it was listed
 		}
 		if err != nil {
@@ -464,7 +464,7 @@ func (s *Server) deleteGroup(ctx context.Context, _ *mcp.CallToolRequest, in Gro
 
 func (s *Server) replayDLQ(ctx context.Context, _ *mcp.CallToolRequest, in ReplayDLQInput) (*mcp.CallToolResult, ReplayDLQOutput, error) {
 	if in.Max < 0 || in.Max > MaxFetchMessages {
-		return nil, ReplayDLQOutput{}, invalidArgf("replay dlq", "max %d must be 1-%d", in.Max, MaxFetchMessages)
+		return nil, ReplayDLQOutput{}, invalidArgf("replay dlq", "max %d must be 0-%d (0 means %d)", in.Max, MaxFetchMessages, MaxFetchMessages)
 	}
 	n, err := s.backend.ReplayDLQ(ctx, in.Topic, in.Max)
 	if err != nil {
