@@ -81,8 +81,11 @@ func TestDropFirstAndAppendRounds(t *testing.T) {
 		if _, err := s.ApplyRetention(ctx, "t", time.Time{}, 3); err != nil {
 			t.Fatal(err)
 		}
-		if tp.dead < 0 || tp.dead > cap(tp.messages)+tp.dead {
-			t.Fatalf("round %d: dead = %d, cap %d", round, tp.dead, cap(tp.messages))
+		// dropFirst reallocates once the dead prefix passes half of the
+		// backing array (dead + cap), so dead never exceeds the live
+		// capacity.
+		if tp.dead < 0 || tp.dead > cap(tp.messages) {
+			t.Fatalf("round %d: dead = %d, cap %d: the dead prefix is past half of the backing array", round, tp.dead, cap(tp.messages))
 		}
 		msgs, err := s.ReadRange(ctx, "t", 0, 10, 0)
 		if err != nil {

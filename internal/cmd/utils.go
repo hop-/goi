@@ -96,12 +96,13 @@ the server would upgrade, is reported as needing an upgrade (exit 1).`,
 }
 
 // openOffline opens the store in dir for a utils command: never creating
-// it, with notices on stderr, and with the lock hint on ErrDataDirInUse.
-// With noUpgrade, a previous-format file fails with sqlite.ErrNeedsUpgrade
-// and the format check only reads it.
-func openOffline(ctx context.Context, stderr io.Writer, dir string, noUpgrade bool) (*sqlite.Store, error) {
+// it, never upgrading it (a previous-format file fails with
+// sqlite.ErrNeedsUpgrade and the format check only reads it), with notices
+// on stderr, and with the lock hint on ErrDataDirInUse. No offline utils
+// command changes the file's format.
+func openOffline(ctx context.Context, stderr io.Writer, dir string) (*sqlite.Store, error) {
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	s, err := sqlite.Open(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: noUpgrade})
+	s, err := sqlite.Open(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: true})
 	if errors.Is(err, sqlite.ErrDataDirInUse) {
 		return nil, fmt.Errorf(`%w (hint: a goi server is running on this data directory; inspect it with "goi client topics stats TOPIC", see "goi client --help")`, err)
 	}
@@ -145,7 +146,7 @@ type utilsStatsJSON struct {
 
 // utilsStats prints the figures of every topic and group in dir.
 func utilsStats(ctx context.Context, stdout, stderr io.Writer, dir, format string) (err error) {
-	s, err := openOffline(ctx, stderr, dir, false)
+	s, err := openOffline(ctx, stderr, dir)
 	if err != nil {
 		return fmt.Errorf("stats: %w", err)
 	}
@@ -238,7 +239,7 @@ var errVerifyProblems = errors.New("verify found problems")
 // problem, not an error.
 func utilsVerify(ctx context.Context, stdout, stderr io.Writer, dir, format string) (err error) {
 	var rep sqlite.VerifyReport
-	s, err := openOffline(ctx, stderr, dir, true)
+	s, err := openOffline(ctx, stderr, dir)
 	switch {
 	case errors.Is(err, sqlite.ErrIncompatibleStore), errors.Is(err, sqlite.ErrNeedsUpgrade):
 		// The format is what failed: unknown (0).

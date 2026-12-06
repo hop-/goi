@@ -90,9 +90,10 @@ func (h *SessionHandler) Handle(ctx context.Context, conn Conn) {
 	defer h.unregister(s)
 	// Close here, not only in the listener, so Shutdown can wait for the
 	// close: a QUIC or TCP/TLS close lingers until the last frames
-	// (GoAway) are delivered, and the listener's hard close after Shutdown
-	// would cut that short. The listener's second Close is harmless. Deferred, so a
-	// recovered panic still releases a waiting Shutdown.
+	// (GoAway) are delivered, and the listener's hard close after
+	// Shutdown would cut that short. The listener's second Close is
+	// harmless. Deferred, so a recovered panic still releases a waiting
+	// Shutdown.
 	defer close(s.closed)
 	defer func() { _ = conn.Close() }()
 	principal := broker.Principal{AuthToken: hello.GetAuthToken(), Name: hello.GetClientName() + "@" + conn.RemoteAddr().String()}
@@ -241,13 +242,24 @@ func cancelRequested(ctx context.Context) bool {
 
 // track registers a request so a Cancel frame can end it, and returns its
 // contexts: ctx for the request and poll for a long poll's wait, both
-// ending on Cancel; done unregisters it and releases the contexts. A
+// ending on Cancel; done unregisters it and releases the contexts. Only a
+// Fetch waits, so only a Fetch (isFetch) gets its own poll context; for
+// other requests poll is ctx, which they never use for a wait. A
 // request_id reused while still running replaces the older entry, which
 // done then leaves alone.
-func (s *session) track(id uint64, reqCtx, pollCtx context.Context) (ctx, poll context.Context, done func()) {
+func (s *session) track(id uint64, reqCtx, pollCtx context.Context, isFetch bool) (ctx, poll context.Context, done func()) {
 	ctx, cancel := context.WithCancelCause(reqCtx)
-	poll, cancelPoll := context.WithCancel(pollCtx)
-	stop := context.AfterFunc(ctx, cancelPoll)
+	poll = ctx
+	release := func() {}
+	if isFetch {
+		var cancelPoll context.CancelFunc
+		poll, cancelPoll = context.WithCancel(pollCtx)
+		stop := context.AfterFunc(ctx, cancelPoll)
+		release = func() {
+			stop()
+			cancelPoll()
+		}
+	}
 	e := &inflight{cancel: cancel}
 	s.cmu.Lock()
 	if s.cancels == nil {
@@ -261,8 +273,7 @@ func (s *session) track(id uint64, reqCtx, pollCtx context.Context) (ctx, poll c
 			delete(s.cancels, id)
 		}
 		s.cmu.Unlock()
-		stop()
-		cancelPoll()
+		release()
 		cancel(nil)
 	}
 }
@@ -441,7 +452,7 @@ func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
 		s.reqs.Add(1)
 		// Tracked before the next frame is read, so a Cancel right after
 		// the request finds it, even while it waits for a slot.
-		ctx, poll, done := s.track(f.GetRequestId(), reqCtx, pollCtx)
+		ctx, poll, done := s.track(f.GetRequestId(), reqCtx, pollCtx, f.GetFetch() != nil)
 		select {
 		case s.sem <- struct{}{}:
 			go s.serveRequest(ctx, poll, f, done)

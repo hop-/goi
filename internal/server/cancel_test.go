@@ -184,8 +184,8 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 // newer one, and the first request's end leaves the newer entry alone.
 func TestR38TrackReusedID(t *testing.T) {
 	s := &session{}
-	ctx1, _, done1 := s.track(1, context.Background(), context.Background())
-	ctx2, poll2, done2 := s.track(1, context.Background(), context.Background())
+	ctx1, _, done1 := s.track(1, context.Background(), context.Background(), true)
+	ctx2, poll2, done2 := s.track(1, context.Background(), context.Background(), true)
 	defer done2()
 	done1()
 	if ctx1.Err() == nil {

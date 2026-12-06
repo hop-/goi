@@ -235,8 +235,8 @@ func ackItemsProto(op string, items []AckItem) ([]*goiv1.AckItem, error) {
 	return out, nil
 }
 
-// count converts a Max option to the wire type.
-// byteBound checks a MaxBytes option for the wire (R-39).
+// byteBound checks a MaxBytes option and converts it to the wire type
+// (R-39); 0 means the server's bound.
 func byteBound(op string, n int64) (uint64, error) {
 	if n < 0 {
 		return 0, fmt.Errorf("%s: %w: max bytes %d must not be negative", op, ErrInvalidArgument, n)
@@ -244,6 +244,7 @@ func byteBound(op string, n int64) (uint64, error) {
 	return uint64(n), nil
 }
 
+// count checks a Max option and converts it to the wire type.
 func count(op string, n int) (uint32, error) {
 	if n < 0 || int64(n) > math.MaxUint32 {
 		return 0, fmt.Errorf("%s: %w: max %d is out of range", op, ErrInvalidArgument, n)

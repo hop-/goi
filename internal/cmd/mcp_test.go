@@ -195,17 +195,34 @@ func TestMCPBridgeMaxResultBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("goi mcp = %v; stderr %s", err, errOut)
 	}
-	fetch, _ := json.Marshal(mcpResponses(t, out)[2])
-	if strings.Count(string(fetch), `\"offset\":`) != 1 || !strings.Contains(string(fetch), `\"offset\":1`) {
-		t.Errorf("fetch response %s, want offset 1 alone", fetch)
+	// Decode the tool result's structured content and count the
+	// deliveries, rather than matching text in the response.
+	raw, _ := json.Marshal(mcpResponses(t, out)[2])
+	var resp struct {
+		Result struct {
+			IsError           bool `json:"isError"`
+			StructuredContent struct {
+				Deliveries []struct {
+					Offset        int64 `json:"offset"`
+					DeliveryCount int   `json:"delivery_count"`
+				} `json:"deliveries"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("fetch response %s: %v", raw, err)
+	}
+	ds := resp.Result.StructuredContent.Deliveries
+	if resp.Result.IsError || len(ds) != 1 || ds[0].Offset != 1 {
+		t.Errorf("fetch response %s, want one delivery, offset 1", raw)
 	}
 	gs, err := c.GroupStats(ctx, "t", "g")
 	if err != nil || gs.Pending != 1 || gs.NextOffset != 2 {
 		t.Errorf("group after the bridge's fetch: %+v %v", gs, err)
 	}
-	ds, err := c.Fetch(ctx, "t", "g", client.FetchOptions{Max: 10})
-	if err != nil || len(ds) != 1 || ds[0].Offset != 2 || ds[0].DeliveryCount != 1 {
-		t.Errorf("next fetch: %+v %v", ds, err)
+	next, err := c.Fetch(ctx, "t", "g", client.FetchOptions{Max: 10})
+	if err != nil || len(next) != 1 || next[0].Offset != 2 || next[0].DeliveryCount != 1 {
+		t.Errorf("next fetch: %+v %v", next, err)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -76,7 +77,10 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 				break fill
 			}
 		}
-		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: min(free, broker.MaxFetchMessages), Wait: wait, Start: opts.Start, MaxBytes: opts.MaxBytes})
+		// One fetch asks for at most MaxFetchMessages (R-21), however many
+		// slots are free.
+		limit := min(free, broker.MaxFetchMessages)
+		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: limit, Wait: wait, Start: opts.Start, MaxBytes: opts.MaxBytes})
 		if err != nil {
 			for range free {
 				<-slots
@@ -87,10 +91,10 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 			return fmt.Errorf("consume %s/%s: %w", topic, group, err)
 		}
 		var excess []Delivery
-		if len(ds) > free {
+		if len(ds) > limit {
 			// A server that returns more than asked for breaks R-21; the
-			// extra deliveries have no slot, so they are given back.
-			ds, excess = ds[:free], ds[free:]
+			// extra deliveries are given back.
+			ds, excess = ds[:limit], ds[limit:]
 		}
 		for i := len(ds); i < free; i++ {
 			<-slots // fewer deliveries than slots
@@ -103,23 +107,26 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 		}
 		if excess != nil {
 			c.giveBack(ctx, topic, group, excess)
-			return fmt.Errorf("consume %s/%s: %w: the server returned %d deliveries for max %d", topic, group, ErrProtocol, free+len(excess), free)
+			return fmt.Errorf("consume %s/%s: %w: the server returned %d deliveries for max %d", topic, group, ErrProtocol, limit+len(excess), limit)
 		}
 	}
 }
 
 // giveBack nacks deliveries Consume can't run, without delay, so they are
-// redelivered at once. It runs even when ctx has ended.
+// redelivered at once, in batches no larger than a Nack takes
+// (MaxFetchMessages items). It runs even when ctx has ended.
 func (c *Client) giveBack(ctx context.Context, topic, group string, ds []Delivery) {
-	items := make([]AckItem, len(ds))
-	for i, d := range ds {
-		items[i] = AckItem{Offset: d.Offset, DeliveryCount: d.DeliveryCount}
-	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
-	// A failure leaves them to the server's redelivery after their ack
-	// wait; Consume reports the protocol error either way.
-	_, _ = c.Nack(sctx, topic, group, items, NackOptions{})
+	for batch := range slices.Chunk(ds, broker.MaxFetchMessages) {
+		items := make([]AckItem, len(batch))
+		for i, d := range batch {
+			items[i] = AckItem{Offset: d.Offset, DeliveryCount: d.DeliveryCount}
+		}
+		// A failure leaves them to the server's redelivery after their
+		// ack wait; Consume reports the protocol error either way.
+		_, _ = c.Nack(sctx, topic, group, items, NackOptions{})
+	}
 }
 
 // handle runs the handler on d and settles d. A panicking handler counts

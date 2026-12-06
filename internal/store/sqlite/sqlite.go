@@ -174,10 +174,11 @@ func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 // Path returns the database file's path.
 func (s *Store) Path() string { return s.path }
 
-// Close stops new calls, waits for the running ones, closes both pools,
-// then releases the data-directory lock. Later calls return the first
-// call's result; other methods fail with broker.ErrUnavailable once Close
-// has begun.
+// Close stops new calls, blocks until the running ones return, closes
+// both pools, then releases the data-directory lock. It doesn't cancel
+// running calls: cancel their contexts first for a prompt close. Later
+// calls return the first call's result; other methods fail with
+// broker.ErrUnavailable once Close has begun.
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()

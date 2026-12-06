@@ -408,7 +408,6 @@ func TestServeLogsCloseErrorsAtDebug(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			res := make(chan error, 1)
 			go func() { res <- l.Serve(ctx) }()
-			time.Sleep(20 * time.Millisecond)
 			cancel()
 			if err := <-res; err != nil {
 				t.Fatalf("Serve = %v", err)
@@ -420,6 +419,52 @@ func TestServeLogsCloseErrorsAtDebug(t *testing.T) {
 			}
 			if tc.wantLog && (!strings.Contains(out, "level=DEBUG") || !strings.Contains(out, "disk on fire")) {
 				t.Errorf("log is not a DEBUG line with the error:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestServeLogsCloseErrorsAtDebugQUIC: QUICListener.Serve's teardown logs
+// a close error other than net.ErrClosed at DEBUG too (F-003), and a clean
+// teardown logs nothing. The failing close comes from a zero *net.UDPConn
+// put in place of the socket: its Close returns EINVAL.
+func TestServeLogsCloseErrorsAtDebugQUIC(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fail    bool
+		wantLog bool
+	}{
+		{"unexpected", true, true},
+		{"clean", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, logs := testLogger()
+			cert, _ := testCert(t)
+			l := NewQUICListener("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}, 0, drainHandler{}, log)
+			if err := l.Listen(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fail {
+				l.mu.Lock()
+				sock := l.udp
+				l.udp = &net.UDPConn{}
+				l.mu.Unlock()
+				t.Cleanup(func() { _ = sock.Close() }) // its error is expected: the transport may have closed it
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			res := make(chan error, 1)
+			go func() { res <- l.Serve(ctx) }()
+			cancel()
+			if err := <-res; err != nil {
+				t.Fatalf("Serve = %v", err)
+			}
+			out := logs.String()
+			logged := strings.Contains(out, "closing the listener failed")
+			if logged != tc.wantLog {
+				t.Fatalf("close error logged = %v, want %v:\n%s", logged, tc.wantLog, out)
+			}
+			if tc.wantLog && (!strings.Contains(out, "level=DEBUG") || !strings.Contains(out, "transport=quic")) {
+				t.Errorf("log is not a DEBUG line for the QUIC listener:\n%s", out)
 			}
 		})
 	}

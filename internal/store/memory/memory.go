@@ -27,7 +27,9 @@ type topic struct {
 	nextOffset int64
 	messages   []broker.Message // ascending offsets, possibly with gaps
 	// dead is the number of zeroed slots before messages[0] in its
-	// backing array, left by dropFirst; reset when the array changes.
+	// backing array, left by dropFirst. Every reassignment of messages
+	// must reset it (a new backing array) or adjust it (a reslice of the
+	// same array).
 	dead   int
 	bytes  int64
 	groups map[string]*group

@@ -67,17 +67,22 @@ func TestPanicInReadReleasesReader(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	for i := range 3 {
+		// A short timeout per read: if a panic kept the only reader, the
+		// next read fails on its ctx instead of hanging the test.
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var rerr error
 		v := recoverPanic(func() {
-			_ = s.read(ctx, func(tx *sql.Tx) error {
+			rerr = s.read(rctx, func(tx *sql.Tx) error {
 				var n int
-				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM topics`).Scan(&n); err != nil {
+				if err := tx.QueryRowContext(rctx, `SELECT count(*) FROM topics`).Scan(&n); err != nil {
 					return err
 				}
 				panic(fmt.Sprint("read panic ", i))
 			})
 		})
+		cancel()
 		if v != fmt.Sprint("read panic ", i) {
-			t.Fatalf("read %d panicked with %v", i, v)
+			t.Fatalf("read %d panicked with %v (read error %v), want its own panic: the reader wasn't released", i, v, rerr)
 		}
 	}
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)

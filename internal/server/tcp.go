@@ -192,8 +192,8 @@ func (c *tcpConn) Close() error {
 // closes or an error, then closes it. The whole close is bounded by
 // closeLinger: a timer then closes the TCP connection, which ends a
 // close_notify write to a peer that doesn't read as well as the read. A
-// connection that can't half-close (a TLS connection whose handshake never
-// finished) is closed at once.
+// connection that can't half-close, or whose CloseWrite fails (a TLS
+// connection whose handshake never finished), is closed at once.
 func closeWriteAndLinger(conn net.Conn) error {
 	cw, ok := conn.(closeWriter)
 	if !ok {
