@@ -12,7 +12,7 @@
 //
 // Frame.body field-number ranges:
 //   1        request_id (not part of the oneof)
-//   2–15     connection-level messages (one-byte tags); 8–15 free for later
+//   2–15     connection-level messages (one-byte tags); 9–15 free for later
 //            control messages
 //   16–63    requests (broker.proto); 33–63 free for later requests
 //   64–127   responses (broker.proto); 78–127 free for later responses
@@ -35,8 +35,8 @@ enum ProtocolVersion {
 }
 
 // Frame is the envelope of every message on a connection (R-23). A
-// response or Error echoes the request_id of its request; Ping, Pong and
-// GoAway use request_id 0, and so do Hello and Welcome.
+// response or Error echoes the request_id of its request; Ping, Pong,
+// GoAway and Cancel use request_id 0, and so do Hello and Welcome.
 message Frame {
   // Chosen by the client, unique among its outstanding requests (R-24).
   uint64 request_id = 1;
@@ -49,6 +49,7 @@ message Frame {
     Ping ping = 5;
     Pong pong = 6;
     GoAway go_away = 7;
+    Cancel cancel = 8;
 
     // Requests, 16–63 (spec §4.4).
     Publish publish = 16;
@@ -167,4 +168,15 @@ enum GoAwayReason {
 message GoAway {
   GoAwayReason reason = 1;
   string message = 2;
+}
+
+// Cancel asks the server to stop a request still in progress (R-38). It is
+// a control frame: its Frame.request_id is 0 and the server never answers
+// it. An unknown or finished request_id is ignored. A cancelled Fetch
+// answers Error{cancelled}; deliveries it had already recorded are released
+// first without using up an attempt (attempt-scoped, D12). Other requests
+// are cancelled best effort: a committed write still answers normally.
+message Cancel {
+  // The request_id of the request to cancel.
+  uint64 request_id = 1;
 }

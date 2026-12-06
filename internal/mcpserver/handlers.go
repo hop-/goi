@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/payload"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -250,7 +251,11 @@ func (s *Server) fetch(ctx context.Context, _ *mcp.CallToolRequest, in FetchInpu
 
 // fetchUntilDrain runs a fetch whose wait (long poll) ends early, with an
 // empty result, when the server starts shutting down (Drain), like the
-// wire protocol's long polls (R-26).
+// wire protocol's long polls (R-26). A fetch cut short that way fails
+// with the context's error, or with a remote server's cancelled error
+// (R-38 answers a cancelled fetch so); any cancelled code counts as
+// drained. A remote fetch that is cancelled after the server recorded its
+// deliveries has them released by the server (R-38).
 func (s *Server) fetchUntilDrain(ctx context.Context, req FetchRequest) ([]Delivery, error) {
 	if req.Wait <= 0 {
 		return s.backend.Fetch(ctx, req)
@@ -265,7 +270,7 @@ func (s *Server) fetchUntilDrain(ctx context.Context, req FetchRequest) ([]Deliv
 		}
 	}()
 	ds, err := s.backend.Fetch(pollCtx, req)
-	if err != nil && ctx.Err() == nil && s.Draining() && errors.Is(err, context.Canceled) {
+	if err != nil && ctx.Err() == nil && s.Draining() && broker.Code(err) == broker.CodeCancelled {
 		return nil, nil
 	}
 	return ds, err

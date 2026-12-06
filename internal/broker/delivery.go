@@ -412,7 +412,42 @@ func (b *Broker) Extend(ctx context.Context, topic, group string, items []AckIte
 	return res, nil
 }
 
-// updatePending is the shared body of Ack, Nack and Extend: it checks
+// ReleaseDeliveries gives back deliveries that a fetch recorded but whose
+// caller is gone, such as a Fetch cancelled after the store commit (R-38):
+// each matching item's deadline becomes now and its delivery count goes
+// back down by one, so the release doesn't use up an attempt toward
+// max_deliver. It is attempt-scoped (D12): an item matches only while the
+// offset's current delivery count is the item's, so a redelivery since
+// is left alone. Items must name an attempt (DeliveryCount >= 1). It is
+// not a wire request; the server calls it for a cancelled fetch. Released
+// offsets are returned sorted; the others are in notPending.
+func (b *Broker) ReleaseDeliveries(ctx context.Context, topic, group string, items []AckItem) (released, notPending []int64, err error) {
+	const op = "release"
+	check := func() error {
+		for _, it := range items {
+			if it.DeliveryCount < 1 {
+				return fmt.Errorf("%w: offset %d: a release names an attempt; delivery_count %d must be at least 1", ErrInvalidArgument, it.Offset, it.DeliveryCount)
+			}
+		}
+		return nil
+	}
+	err = b.updatePending(ctx, op, topic, group, items, check, func(c *GroupChange, off int64, p PendingEntry, _ time.Duration) {
+		p.DeliveryCount--
+		p.Deadline = c.Now
+		c.Set[off] = p
+		released = append(released, off)
+	}, &notPending)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(released) > 0 {
+		b.signal(topic) // the released messages are available now
+	}
+	return released, notPending, nil
+}
+
+// updatePending is the shared body of Ack, Nack, Extend and
+// ReleaseDeliveries: it checks
 // the request (names, items, then the optional check), then, under the
 // topic lock, calls each for every distinct offset whose items match its
 // current attempt (R-5), in ascending order, collects the others in

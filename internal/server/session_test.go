@@ -820,7 +820,7 @@ func TestConversions(t *testing.T) {
 	if upd, err := settingsUpdate("op", nil); err != nil || upd != (broker.SettingsUpdate{}) {
 		t.Errorf("settingsUpdate(nil) = %+v, %v", upd, err)
 	}
-	if _, err := dispatch(context.Background(), context.Background(), nil, &goiv1.Frame{}); !errors.Is(err, broker.ErrInvalidArgument) {
+	if _, err := dispatch(context.Background(), context.Background(), nil, &goiv1.Frame{}, slog.Default()); !errors.Is(err, broker.ErrInvalidArgument) {
 		t.Errorf("dispatch(no body) = %v", err)
 	}
 }

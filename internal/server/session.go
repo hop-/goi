@@ -212,12 +212,70 @@ type session struct {
 	sem  chan struct{}     // in-flight request slots
 	reqs sync.WaitGroup    // in-flight requests
 
+	cmu     sync.Mutex
+	cancels map[uint64]*inflight // running requests by request_id, for Cancel (R-38)
+
 	draining   atomic.Bool
 	drainOnce  sync.Once
 	drainCh    chan struct{} // closed by drain
 	writerStop chan struct{} // closed when no more frames will be sent
 	quit       chan struct{} // closed when the session has ended
 	closed     chan struct{} // closed when its connection is closed
+}
+
+// inflight is a running request that a Cancel frame can end (R-38).
+type inflight struct {
+	cancel context.CancelCauseFunc
+}
+
+// errCancelRequested is the cause of a request context ended by the
+// client's Cancel frame (R-38). It wraps context.Canceled, so the answer's
+// code is cancelled.
+var errCancelRequested = fmt.Errorf("cancelled by the client: %w", context.Canceled)
+
+// cancelRequested reports whether ctx, a request's context, was ended by
+// the client's Cancel frame rather than by the session ending.
+func cancelRequested(ctx context.Context) bool {
+	return context.Cause(ctx) == errCancelRequested
+}
+
+// track registers a request so a Cancel frame can end it, and returns its
+// contexts: ctx for the request and poll for a long poll's wait, both
+// ending on Cancel; done unregisters it and releases the contexts. A
+// request_id reused while still running replaces the older entry, which
+// done then leaves alone.
+func (s *session) track(id uint64, reqCtx, pollCtx context.Context) (ctx, poll context.Context, done func()) {
+	ctx, cancel := context.WithCancelCause(reqCtx)
+	poll, cancelPoll := context.WithCancel(pollCtx)
+	stop := context.AfterFunc(ctx, cancelPoll)
+	e := &inflight{cancel: cancel}
+	s.cmu.Lock()
+	if s.cancels == nil {
+		s.cancels = make(map[uint64]*inflight)
+	}
+	s.cancels[id] = e
+	s.cmu.Unlock()
+	return ctx, poll, func() {
+		s.cmu.Lock()
+		if s.cancels[id] == e {
+			delete(s.cancels, id)
+		}
+		s.cmu.Unlock()
+		stop()
+		cancelPoll()
+		cancel(nil)
+	}
+}
+
+// cancelRequest ends a running request's context on the client's Cancel
+// frame (R-38); an unknown or finished request_id is ignored.
+func (s *session) cancelRequest(id uint64) {
+	s.cmu.Lock()
+	e := s.cancels[id]
+	s.cmu.Unlock()
+	if e != nil {
+		e.cancel(errCancelRequested)
+	}
 }
 
 // endReason is why the read loop stopped.
@@ -350,6 +408,10 @@ func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
 			continue
 		case *goiv1.Frame_Pong:
 			continue
+		case *goiv1.Frame_Cancel:
+			// R-38: a control frame, never answered.
+			s.cancelRequest(body.Cancel.GetRequestId())
+			continue
 		case *goiv1.Frame_GoAway:
 			return endClosed, nil
 		}
@@ -367,15 +429,19 @@ func (s *session) readLoop(reqCtx, pollCtx context.Context) (endReason, error) {
 			return endDrain, nil
 		}
 		s.reqs.Add(1)
-		go s.serveRequest(reqCtx, pollCtx, f)
+		// Tracked before the next frame is read, so a Cancel right after
+		// the request finds it.
+		ctx, poll, done := s.track(f.GetRequestId(), reqCtx, pollCtx)
+		go s.serveRequest(ctx, poll, f, done)
 	}
 }
 
-// serveRequest runs one request and queues its response. A panic answers
-// internal and ends only this connection (R-27).
-func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame) {
+// serveRequest runs one request and queues its response, then calls
+// done. A panic answers internal and ends only this connection (R-27).
+func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame, done func()) {
 	defer s.reqs.Done()
 	defer func() { <-s.sem }()
+	defer done()
 	defer func() {
 		if r := recover(); r != nil {
 			s.log.Error("request handler panicked; closing the connection",
@@ -384,7 +450,7 @@ func (s *session) serveRequest(ctx, pollCtx context.Context, f *goiv1.Frame) {
 			s.drain()
 		}
 	}()
-	resp, err := dispatch(ctx, pollCtx, s.h.Broker, f)
+	resp, err := dispatch(ctx, pollCtx, s.h.Broker, f, s.log)
 	if err != nil {
 		resp = wire.ErrorFrame(0, err)
 	}

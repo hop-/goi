@@ -12,7 +12,7 @@
 //
 // Frame.body field-number ranges:
 //   1        request_id (not part of the oneof)
-//   2–15     connection-level messages (one-byte tags); 8–15 free for later
+//   2–15     connection-level messages (one-byte tags); 9–15 free for later
 //            control messages
 //   16–63    requests (broker.proto); 33–63 free for later requests
 //   64–127   responses (broker.proto); 78–127 free for later responses
@@ -224,8 +224,8 @@ func (GoAwayReason) EnumDescriptor() ([]byte, []int) {
 }
 
 // Frame is the envelope of every message on a connection (R-23). A
-// response or Error echoes the request_id of its request; Ping, Pong and
-// GoAway use request_id 0, and so do Hello and Welcome.
+// response or Error echoes the request_id of its request; Ping, Pong,
+// GoAway and Cancel use request_id 0, and so do Hello and Welcome.
 type Frame struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Chosen by the client, unique among its outstanding requests (R-24).
@@ -238,6 +238,7 @@ type Frame struct {
 	//	*Frame_Ping
 	//	*Frame_Pong
 	//	*Frame_GoAway
+	//	*Frame_Cancel
 	//	*Frame_Publish
 	//	*Frame_Fetch
 	//	*Frame_Ack
@@ -367,6 +368,15 @@ func (x *Frame) GetGoAway() *GoAway {
 	if x != nil {
 		if x, ok := x.Body.(*Frame_GoAway); ok {
 			return x.GoAway
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetCancel() *Cancel {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_Cancel); ok {
+			return x.Cancel
 		}
 	}
 	return nil
@@ -680,6 +690,10 @@ type Frame_GoAway struct {
 	GoAway *GoAway `protobuf:"bytes,7,opt,name=go_away,json=goAway,proto3,oneof"`
 }
 
+type Frame_Cancel struct {
+	Cancel *Cancel `protobuf:"bytes,8,opt,name=cancel,proto3,oneof"`
+}
+
 type Frame_Publish struct {
 	// Requests, 16–63 (spec §4.4).
 	Publish *Publish `protobuf:"bytes,16,opt,name=publish,proto3,oneof"`
@@ -817,6 +831,8 @@ func (*Frame_Ping) isFrame_Body() {}
 func (*Frame_Pong) isFrame_Body() {}
 
 func (*Frame_GoAway) isFrame_Body() {}
+
+func (*Frame_Cancel) isFrame_Body() {}
 
 func (*Frame_Publish) isFrame_Body() {}
 
@@ -1272,11 +1288,62 @@ func (x *GoAway) GetMessage() string {
 	return ""
 }
 
+// Cancel asks the server to stop a request still in progress (R-38). It is
+// a control frame: its Frame.request_id is 0 and the server never answers
+// it. An unknown or finished request_id is ignored. A cancelled Fetch
+// answers Error{cancelled}; deliveries it had already recorded are released
+// first without using up an attempt (attempt-scoped, D12). Other requests
+// are cancelled best effort: a committed write still answers normally.
+type Cancel struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The request_id of the request to cancel.
+	RequestId     uint64 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Cancel) Reset() {
+	*x = Cancel{}
+	mi := &file_goi_v1_frame_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Cancel) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Cancel) ProtoMessage() {}
+
+func (x *Cancel) ProtoReflect() protoreflect.Message {
+	mi := &file_goi_v1_frame_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Cancel.ProtoReflect.Descriptor instead.
+func (*Cancel) Descriptor() ([]byte, []int) {
+	return file_goi_v1_frame_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *Cancel) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
 var File_goi_v1_frame_proto protoreflect.FileDescriptor
 
 const file_goi_v1_frame_proto_rawDesc = "" +
 	"\n" +
-	"\x12goi/v1/frame.proto\x12\x06goi.v1\x1a\x13goi/v1/broker.proto\"\x8a\x0f\n" +
+	"\x12goi/v1/frame.proto\x12\x06goi.v1\x1a\x13goi/v1/broker.proto\"\xb4\x0f\n" +
 	"\x05Frame\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\x04R\trequestId\x12%\n" +
@@ -1285,7 +1352,8 @@ const file_goi_v1_frame_proto_rawDesc = "" +
 	"\x05error\x18\x04 \x01(\v2\r.goi.v1.ErrorH\x00R\x05error\x12\"\n" +
 	"\x04ping\x18\x05 \x01(\v2\f.goi.v1.PingH\x00R\x04ping\x12\"\n" +
 	"\x04pong\x18\x06 \x01(\v2\f.goi.v1.PongH\x00R\x04pong\x12)\n" +
-	"\ago_away\x18\a \x01(\v2\x0e.goi.v1.GoAwayH\x00R\x06goAway\x12+\n" +
+	"\ago_away\x18\a \x01(\v2\x0e.goi.v1.GoAwayH\x00R\x06goAway\x12(\n" +
+	"\x06cancel\x18\b \x01(\v2\x0e.goi.v1.CancelH\x00R\x06cancel\x12+\n" +
 	"\apublish\x18\x10 \x01(\v2\x0f.goi.v1.PublishH\x00R\apublish\x12%\n" +
 	"\x05fetch\x18\x11 \x01(\v2\r.goi.v1.FetchH\x00R\x05fetch\x12\x1f\n" +
 	"\x03ack\x18\x12 \x01(\v2\v.goi.v1.AckH\x00R\x03ack\x12\"\n" +
@@ -1363,7 +1431,10 @@ const file_goi_v1_frame_proto_rawDesc = "" +
 	"\x05nonce\x18\x01 \x01(\x04R\x05nonce\"P\n" +
 	"\x06GoAway\x12,\n" +
 	"\x06reason\x18\x01 \x01(\x0e2\x14.goi.v1.GoAwayReasonR\x06reason\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage*K\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"'\n" +
+	"\x06Cancel\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId*K\n" +
 	"\x0fProtocolVersion\x12 \n" +
 	"\x1cPROTOCOL_VERSION_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12PROTOCOL_VERSION_1\x10\x01*\xd3\x02\n" +
@@ -1399,7 +1470,7 @@ func file_goi_v1_frame_proto_rawDescGZIP() []byte {
 }
 
 var file_goi_v1_frame_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_goi_v1_frame_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_goi_v1_frame_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_goi_v1_frame_proto_goTypes = []any{
 	(ProtocolVersion)(0),     // 0: goi.v1.ProtocolVersion
 	(ErrorCode)(0),           // 1: goi.v1.ErrorCode
@@ -1411,38 +1482,39 @@ var file_goi_v1_frame_proto_goTypes = []any{
 	(*Ping)(nil),             // 7: goi.v1.Ping
 	(*Pong)(nil),             // 8: goi.v1.Pong
 	(*GoAway)(nil),           // 9: goi.v1.GoAway
-	nil,                      // 10: goi.v1.Error.DetailsEntry
-	(*Publish)(nil),          // 11: goi.v1.Publish
-	(*Fetch)(nil),            // 12: goi.v1.Fetch
-	(*Ack)(nil),              // 13: goi.v1.Ack
-	(*Nack)(nil),             // 14: goi.v1.Nack
-	(*Extend)(nil),           // 15: goi.v1.Extend
-	(*Peek)(nil),             // 16: goi.v1.Peek
-	(*ListTopics)(nil),       // 17: goi.v1.ListTopics
-	(*TopicStats)(nil),       // 18: goi.v1.TopicStats
-	(*ListGroups)(nil),       // 19: goi.v1.ListGroups
-	(*GroupStats)(nil),       // 20: goi.v1.GroupStats
-	(*CreateTopic)(nil),      // 21: goi.v1.CreateTopic
-	(*UpdateTopic)(nil),      // 22: goi.v1.UpdateTopic
-	(*DeleteTopic)(nil),      // 23: goi.v1.DeleteTopic
-	(*PurgeTopic)(nil),       // 24: goi.v1.PurgeTopic
-	(*ResetGroup)(nil),       // 25: goi.v1.ResetGroup
-	(*DeleteGroup)(nil),      // 26: goi.v1.DeleteGroup
-	(*ReplayDLQ)(nil),        // 27: goi.v1.ReplayDLQ
-	(*PublishResult)(nil),    // 28: goi.v1.PublishResult
-	(*FetchResult)(nil),      // 29: goi.v1.FetchResult
-	(*AckResult)(nil),        // 30: goi.v1.AckResult
-	(*NackResult)(nil),       // 31: goi.v1.NackResult
-	(*ExtendResult)(nil),     // 32: goi.v1.ExtendResult
-	(*PeekResult)(nil),       // 33: goi.v1.PeekResult
-	(*TopicList)(nil),        // 34: goi.v1.TopicList
-	(*TopicStatsResult)(nil), // 35: goi.v1.TopicStatsResult
-	(*GroupList)(nil),        // 36: goi.v1.GroupList
-	(*GroupStatsResult)(nil), // 37: goi.v1.GroupStatsResult
-	(*TopicInfo)(nil),        // 38: goi.v1.TopicInfo
-	(*GroupInfo)(nil),        // 39: goi.v1.GroupInfo
-	(*Empty)(nil),            // 40: goi.v1.Empty
-	(*ReplayResult)(nil),     // 41: goi.v1.ReplayResult
+	(*Cancel)(nil),           // 10: goi.v1.Cancel
+	nil,                      // 11: goi.v1.Error.DetailsEntry
+	(*Publish)(nil),          // 12: goi.v1.Publish
+	(*Fetch)(nil),            // 13: goi.v1.Fetch
+	(*Ack)(nil),              // 14: goi.v1.Ack
+	(*Nack)(nil),             // 15: goi.v1.Nack
+	(*Extend)(nil),           // 16: goi.v1.Extend
+	(*Peek)(nil),             // 17: goi.v1.Peek
+	(*ListTopics)(nil),       // 18: goi.v1.ListTopics
+	(*TopicStats)(nil),       // 19: goi.v1.TopicStats
+	(*ListGroups)(nil),       // 20: goi.v1.ListGroups
+	(*GroupStats)(nil),       // 21: goi.v1.GroupStats
+	(*CreateTopic)(nil),      // 22: goi.v1.CreateTopic
+	(*UpdateTopic)(nil),      // 23: goi.v1.UpdateTopic
+	(*DeleteTopic)(nil),      // 24: goi.v1.DeleteTopic
+	(*PurgeTopic)(nil),       // 25: goi.v1.PurgeTopic
+	(*ResetGroup)(nil),       // 26: goi.v1.ResetGroup
+	(*DeleteGroup)(nil),      // 27: goi.v1.DeleteGroup
+	(*ReplayDLQ)(nil),        // 28: goi.v1.ReplayDLQ
+	(*PublishResult)(nil),    // 29: goi.v1.PublishResult
+	(*FetchResult)(nil),      // 30: goi.v1.FetchResult
+	(*AckResult)(nil),        // 31: goi.v1.AckResult
+	(*NackResult)(nil),       // 32: goi.v1.NackResult
+	(*ExtendResult)(nil),     // 33: goi.v1.ExtendResult
+	(*PeekResult)(nil),       // 34: goi.v1.PeekResult
+	(*TopicList)(nil),        // 35: goi.v1.TopicList
+	(*TopicStatsResult)(nil), // 36: goi.v1.TopicStatsResult
+	(*GroupList)(nil),        // 37: goi.v1.GroupList
+	(*GroupStatsResult)(nil), // 38: goi.v1.GroupStatsResult
+	(*TopicInfo)(nil),        // 39: goi.v1.TopicInfo
+	(*GroupInfo)(nil),        // 40: goi.v1.GroupInfo
+	(*Empty)(nil),            // 41: goi.v1.Empty
+	(*ReplayResult)(nil),     // 42: goi.v1.ReplayResult
 }
 var file_goi_v1_frame_proto_depIdxs = []int32{
 	4,  // 0: goi.v1.Frame.hello:type_name -> goi.v1.Hello
@@ -1451,45 +1523,46 @@ var file_goi_v1_frame_proto_depIdxs = []int32{
 	7,  // 3: goi.v1.Frame.ping:type_name -> goi.v1.Ping
 	8,  // 4: goi.v1.Frame.pong:type_name -> goi.v1.Pong
 	9,  // 5: goi.v1.Frame.go_away:type_name -> goi.v1.GoAway
-	11, // 6: goi.v1.Frame.publish:type_name -> goi.v1.Publish
-	12, // 7: goi.v1.Frame.fetch:type_name -> goi.v1.Fetch
-	13, // 8: goi.v1.Frame.ack:type_name -> goi.v1.Ack
-	14, // 9: goi.v1.Frame.nack:type_name -> goi.v1.Nack
-	15, // 10: goi.v1.Frame.extend:type_name -> goi.v1.Extend
-	16, // 11: goi.v1.Frame.peek:type_name -> goi.v1.Peek
-	17, // 12: goi.v1.Frame.list_topics:type_name -> goi.v1.ListTopics
-	18, // 13: goi.v1.Frame.topic_stats:type_name -> goi.v1.TopicStats
-	19, // 14: goi.v1.Frame.list_groups:type_name -> goi.v1.ListGroups
-	20, // 15: goi.v1.Frame.group_stats:type_name -> goi.v1.GroupStats
-	21, // 16: goi.v1.Frame.create_topic:type_name -> goi.v1.CreateTopic
-	22, // 17: goi.v1.Frame.update_topic:type_name -> goi.v1.UpdateTopic
-	23, // 18: goi.v1.Frame.delete_topic:type_name -> goi.v1.DeleteTopic
-	24, // 19: goi.v1.Frame.purge_topic:type_name -> goi.v1.PurgeTopic
-	25, // 20: goi.v1.Frame.reset_group:type_name -> goi.v1.ResetGroup
-	26, // 21: goi.v1.Frame.delete_group:type_name -> goi.v1.DeleteGroup
-	27, // 22: goi.v1.Frame.replay_dlq:type_name -> goi.v1.ReplayDLQ
-	28, // 23: goi.v1.Frame.publish_result:type_name -> goi.v1.PublishResult
-	29, // 24: goi.v1.Frame.fetch_result:type_name -> goi.v1.FetchResult
-	30, // 25: goi.v1.Frame.ack_result:type_name -> goi.v1.AckResult
-	31, // 26: goi.v1.Frame.nack_result:type_name -> goi.v1.NackResult
-	32, // 27: goi.v1.Frame.extend_result:type_name -> goi.v1.ExtendResult
-	33, // 28: goi.v1.Frame.peek_result:type_name -> goi.v1.PeekResult
-	34, // 29: goi.v1.Frame.topic_list:type_name -> goi.v1.TopicList
-	35, // 30: goi.v1.Frame.topic_stats_result:type_name -> goi.v1.TopicStatsResult
-	36, // 31: goi.v1.Frame.group_list:type_name -> goi.v1.GroupList
-	37, // 32: goi.v1.Frame.group_stats_result:type_name -> goi.v1.GroupStatsResult
-	38, // 33: goi.v1.Frame.topic_info:type_name -> goi.v1.TopicInfo
-	39, // 34: goi.v1.Frame.group_info:type_name -> goi.v1.GroupInfo
-	40, // 35: goi.v1.Frame.empty:type_name -> goi.v1.Empty
-	41, // 36: goi.v1.Frame.replay_result:type_name -> goi.v1.ReplayResult
-	1,  // 37: goi.v1.Error.code:type_name -> goi.v1.ErrorCode
-	10, // 38: goi.v1.Error.details:type_name -> goi.v1.Error.DetailsEntry
-	2,  // 39: goi.v1.GoAway.reason:type_name -> goi.v1.GoAwayReason
-	40, // [40:40] is the sub-list for method output_type
-	40, // [40:40] is the sub-list for method input_type
-	40, // [40:40] is the sub-list for extension type_name
-	40, // [40:40] is the sub-list for extension extendee
-	0,  // [0:40] is the sub-list for field type_name
+	10, // 6: goi.v1.Frame.cancel:type_name -> goi.v1.Cancel
+	12, // 7: goi.v1.Frame.publish:type_name -> goi.v1.Publish
+	13, // 8: goi.v1.Frame.fetch:type_name -> goi.v1.Fetch
+	14, // 9: goi.v1.Frame.ack:type_name -> goi.v1.Ack
+	15, // 10: goi.v1.Frame.nack:type_name -> goi.v1.Nack
+	16, // 11: goi.v1.Frame.extend:type_name -> goi.v1.Extend
+	17, // 12: goi.v1.Frame.peek:type_name -> goi.v1.Peek
+	18, // 13: goi.v1.Frame.list_topics:type_name -> goi.v1.ListTopics
+	19, // 14: goi.v1.Frame.topic_stats:type_name -> goi.v1.TopicStats
+	20, // 15: goi.v1.Frame.list_groups:type_name -> goi.v1.ListGroups
+	21, // 16: goi.v1.Frame.group_stats:type_name -> goi.v1.GroupStats
+	22, // 17: goi.v1.Frame.create_topic:type_name -> goi.v1.CreateTopic
+	23, // 18: goi.v1.Frame.update_topic:type_name -> goi.v1.UpdateTopic
+	24, // 19: goi.v1.Frame.delete_topic:type_name -> goi.v1.DeleteTopic
+	25, // 20: goi.v1.Frame.purge_topic:type_name -> goi.v1.PurgeTopic
+	26, // 21: goi.v1.Frame.reset_group:type_name -> goi.v1.ResetGroup
+	27, // 22: goi.v1.Frame.delete_group:type_name -> goi.v1.DeleteGroup
+	28, // 23: goi.v1.Frame.replay_dlq:type_name -> goi.v1.ReplayDLQ
+	29, // 24: goi.v1.Frame.publish_result:type_name -> goi.v1.PublishResult
+	30, // 25: goi.v1.Frame.fetch_result:type_name -> goi.v1.FetchResult
+	31, // 26: goi.v1.Frame.ack_result:type_name -> goi.v1.AckResult
+	32, // 27: goi.v1.Frame.nack_result:type_name -> goi.v1.NackResult
+	33, // 28: goi.v1.Frame.extend_result:type_name -> goi.v1.ExtendResult
+	34, // 29: goi.v1.Frame.peek_result:type_name -> goi.v1.PeekResult
+	35, // 30: goi.v1.Frame.topic_list:type_name -> goi.v1.TopicList
+	36, // 31: goi.v1.Frame.topic_stats_result:type_name -> goi.v1.TopicStatsResult
+	37, // 32: goi.v1.Frame.group_list:type_name -> goi.v1.GroupList
+	38, // 33: goi.v1.Frame.group_stats_result:type_name -> goi.v1.GroupStatsResult
+	39, // 34: goi.v1.Frame.topic_info:type_name -> goi.v1.TopicInfo
+	40, // 35: goi.v1.Frame.group_info:type_name -> goi.v1.GroupInfo
+	41, // 36: goi.v1.Frame.empty:type_name -> goi.v1.Empty
+	42, // 37: goi.v1.Frame.replay_result:type_name -> goi.v1.ReplayResult
+	1,  // 38: goi.v1.Error.code:type_name -> goi.v1.ErrorCode
+	11, // 39: goi.v1.Error.details:type_name -> goi.v1.Error.DetailsEntry
+	2,  // 40: goi.v1.GoAway.reason:type_name -> goi.v1.GoAwayReason
+	41, // [41:41] is the sub-list for method output_type
+	41, // [41:41] is the sub-list for method input_type
+	41, // [41:41] is the sub-list for extension type_name
+	41, // [41:41] is the sub-list for extension extendee
+	0,  // [0:41] is the sub-list for field type_name
 }
 
 func init() { file_goi_v1_frame_proto_init() }
@@ -1505,6 +1578,7 @@ func file_goi_v1_frame_proto_init() {
 		(*Frame_Ping)(nil),
 		(*Frame_Pong)(nil),
 		(*Frame_GoAway)(nil),
+		(*Frame_Cancel)(nil),
 		(*Frame_Publish)(nil),
 		(*Frame_Fetch)(nil),
 		(*Frame_Ack)(nil),
@@ -1543,7 +1617,7 @@ func file_goi_v1_frame_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_goi_v1_frame_proto_rawDesc), len(file_goi_v1_frame_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
