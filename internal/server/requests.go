@@ -20,7 +20,7 @@ type Broker interface {
 	Ack(ctx context.Context, topic, group string, items []broker.AckItem) (broker.AckResult, error)
 	Nack(ctx context.Context, req broker.NackRequest) (broker.NackResult, error)
 	Extend(ctx context.Context, topic, group string, items []broker.AckItem) (broker.ExtendResult, error)
-	Peek(ctx context.Context, topic string, from int64, limit int) ([]broker.Message, error)
+	Peek(ctx context.Context, topic string, from int64, limit int, maxBytes int64) ([]broker.Message, error)
 	ListTopics(ctx context.Context) ([]broker.TopicInfo, error)
 	TopicStats(ctx context.Context, topic string) (broker.TopicStats, error)
 	ListGroups(ctx context.Context, topic string) ([]broker.GroupInfo, error)
@@ -105,7 +105,7 @@ func dispatch(ctx, pollCtx context.Context, b Broker, f *goiv1.Frame) (*goiv1.Fr
 
 	case *goiv1.Frame_Peek:
 		r := body.Peek
-		msgs, err := b.Peek(ctx, r.GetTopic(), r.GetFromOffset(), int(r.GetMax()))
+		msgs, err := b.Peek(ctx, r.GetTopic(), r.GetFromOffset(), int(r.GetMax()), maxBytes(r.GetMaxBytes()))
 		if err != nil {
 			return nil, err
 		}
@@ -253,6 +253,7 @@ func fetch(ctx, pollCtx context.Context, b Broker, r *goiv1.Fetch) (*goiv1.Frame
 	}
 	ds, err := b.Fetch(fctx, broker.FetchRequest{
 		Topic: r.GetTopic(), Group: r.GetGroup(), Max: int(r.GetMax()), Wait: wait, Start: start,
+		MaxBytes: maxBytes(r.GetMaxBytes()),
 	})
 	if err != nil {
 		if ctx.Err() == nil && pollCtx.Err() != nil && errors.Is(err, context.Canceled) {
@@ -286,6 +287,16 @@ func millis(op, field string, ms int64) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: %w: %s %d is out of range", op, broker.ErrInvalidArgument, field, ms)
 	}
 	return time.Duration(ms) * time.Millisecond, nil
+}
+
+// maxBytes converts a request's max_bytes (R-39) to the broker's bound.
+// The broker applies min(max_bytes, MAX_FETCH_BYTES), so a value beyond
+// int64 is the same as the largest one.
+func maxBytes(n uint64) int64 {
+	if n > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(n)
 }
 
 func ackItems(items []*goiv1.AckItem) []broker.AckItem {

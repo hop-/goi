@@ -151,10 +151,7 @@ func (b *Broker) fetchOnce(ctx context.Context, req FetchRequest, limit int) ([]
 	change := b.newChange(topic, group, now)
 	var out []Delivery
 	var bytes int64
-	budget := b.opts.MaxFetchBytes
-	if req.MaxBytes > 0 {
-		budget = min(budget, req.MaxBytes)
-	}
+	budget := b.byteBound(req.MaxBytes)
 	full := func(size int64) bool { return len(out) > 0 && bytes+size > budget }
 	expiredLeft := false // the byte budget stopped the expired pass
 
@@ -225,6 +222,15 @@ func (b *Broker) fetchOnce(ctx context.Context, req FetchRequest, limit int) ([]
 		return nil, time.Time{}, err
 	}
 	return out, earliestDeadline(g.Pending, change), nil
+}
+
+// byteBound returns a fetch or peek result's byte bound: maxBytes when it
+// is positive and below MaxFetchBytes, else MaxFetchBytes (R-21, R-39).
+func (b *Broker) byteBound(maxBytes int64) int64 {
+	if maxBytes > 0 {
+		return min(maxBytes, b.opts.MaxFetchBytes)
+	}
+	return b.opts.MaxFetchBytes
 }
 
 func delivery(topic string, m Message, p PendingEntry) Delivery {

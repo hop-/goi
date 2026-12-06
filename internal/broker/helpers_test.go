@@ -117,7 +117,7 @@ func (e *env) topicStats(t *testing.T, topic string) broker.TopicStats {
 
 func (e *env) peekAll(t *testing.T, topic string) []broker.Message {
 	t.Helper()
-	msgs, err := e.b.Peek(context.Background(), topic, 0, broker.MaxFetchMessages)
+	msgs, err := e.b.Peek(context.Background(), topic, 0, broker.MaxFetchMessages, 0)
 	if err != nil {
 		t.Fatalf("Peek(%q): %v", topic, err)
 	}

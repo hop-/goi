@@ -43,6 +43,11 @@ type FetchOptions struct {
 	Wait time.Duration
 	// Start applies only when the fetch creates the group.
 	Start Start
+	// MaxBytes bounds the result's size in bytes (payloads plus header
+	// keys and values); the server applies min(MaxBytes, its
+	// MAX_FETCH_BYTES), and 0 means MAX_FETCH_BYTES. At least one message
+	// is returned when one is available (R-21, R-39).
+	MaxBytes int64
 }
 
 // AckItem names a delivery attempt to Ack, Nack or Extend: an offset and
@@ -87,6 +92,8 @@ type PeekOptions struct {
 	From int64
 	// Max is the most messages to return, 1–1,000; 0 means 1.
 	Max int
+	// MaxBytes bounds the result's size like FetchOptions.MaxBytes.
+	MaxBytes int64
 }
 
 // TopicSettings are a topic's settings (R-19).
@@ -229,6 +236,14 @@ func ackItemsProto(op string, items []AckItem) ([]*goiv1.AckItem, error) {
 }
 
 // count converts a Max option to the wire type.
+// byteBound checks a MaxBytes option for the wire (R-39).
+func byteBound(op string, n int64) (uint64, error) {
+	if n < 0 {
+		return 0, fmt.Errorf("%s: %w: max bytes %d must not be negative", op, ErrInvalidArgument, n)
+	}
+	return uint64(n), nil
+}
+
 func count(op string, n int) (uint32, error) {
 	if n < 0 || int64(n) > math.MaxUint32 {
 		return 0, fmt.Errorf("%s: %w: max %d is out of range", op, ErrInvalidArgument, n)

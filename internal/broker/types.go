@@ -175,8 +175,8 @@ type FetchRequest struct {
 	Start Start         // for a new group only (R-9)
 	// MaxBytes lowers the result's byte bound (R-21) below
 	// Options.MaxFetchBytes for this call; 0 keeps MaxFetchBytes. At least
-	// one message is still returned when one is available. MCP uses it for
-	// MCP_MAX_RESULT_BYTES (R-33).
+	// one message is still returned when one is available. The wire
+	// Fetch.max_bytes (R-39) and MCP's MCP_MAX_RESULT_BYTES (R-33) set it.
 	MaxBytes int64
 }
 

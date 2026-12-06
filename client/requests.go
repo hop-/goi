@@ -119,12 +119,16 @@ func (c *Client) Fetch(ctx context.Context, topic, group string, opts FetchOptio
 	if err != nil {
 		return nil, err
 	}
+	maxBytes, err := byteBound("fetch", opts.MaxBytes)
+	if err != nil {
+		return nil, err
+	}
 	start := goiv1.Start_START_EARLIEST
 	if opts.Start == StartLatest {
 		start = goiv1.Start_START_LATEST
 	}
 	r, err := call(ctx, c, "fetch", &goiv1.Frame{Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{
-		Topic: topic, Group: group, Max: n, WaitMs: opts.Wait.Milliseconds(), Start: start,
+		Topic: topic, Group: group, Max: n, WaitMs: opts.Wait.Milliseconds(), Start: start, MaxBytes: maxBytes,
 	}}}, (*goiv1.Frame).GetFetchResult, notNil)
 	if err != nil {
 		return nil, err
@@ -200,7 +204,11 @@ func (c *Client) Peek(ctx context.Context, topic string, opts PeekOptions) ([]St
 	if err != nil {
 		return nil, err
 	}
-	r, err := call(ctx, c, "peek", &goiv1.Frame{Body: &goiv1.Frame_Peek{Peek: &goiv1.Peek{Topic: topic, FromOffset: opts.From, Max: n}}},
+	maxBytes, err := byteBound("peek", opts.MaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	r, err := call(ctx, c, "peek", &goiv1.Frame{Body: &goiv1.Frame_Peek{Peek: &goiv1.Peek{Topic: topic, FromOffset: opts.From, Max: n, MaxBytes: maxBytes}}},
 		(*goiv1.Frame).GetPeekResult, notNil)
 	if err != nil {
 		return nil, err

@@ -334,7 +334,7 @@ func TestNewValidatesOptions(t *testing.T) {
 		if err != nil || len(offs) != 1 {
 			t.Fatalf("Publish = %v, %v", offs, err)
 		}
-		msgs, err := b.Peek(context.Background(), "t", 0, 1)
+		msgs, err := b.Peek(context.Background(), "t", 0, 1, 0)
 		if err != nil || len(msgs) != 1 {
 			t.Fatal(err)
 		}

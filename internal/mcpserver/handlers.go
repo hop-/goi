@@ -193,7 +193,7 @@ func (s *Server) peek(ctx context.Context, _ *mcp.CallToolRequest, in PeekInput)
 	if in.FromOffset < 0 {
 		return nil, PeekOutput{}, invalidArgf("peek", "from_offset %d must not be negative", in.FromOffset)
 	}
-	msgs, err := s.backend.Peek(ctx, in.Topic, in.FromOffset, limit)
+	msgs, err := s.backend.Peek(ctx, in.Topic, in.FromOffset, limit, s.maxResultBytes)
 	if err != nil {
 		return nil, PeekOutput{}, toolError(err)
 	}

@@ -24,6 +24,9 @@ type ConsumeOptions struct {
 	NackDelay time.Duration
 	// Start applies only when Consume creates the group.
 	Start Start
+	// MaxBytes bounds each fetch's result in bytes, like
+	// FetchOptions.MaxBytes; 0 means the server's MAX_FETCH_BYTES.
+	MaxBytes int64
 }
 
 // consumeWait is Consume's default long-poll wait: the server's cap
@@ -76,7 +79,7 @@ func (c *Client) Consume(ctx context.Context, topic, group string, handler Handl
 				break fill
 			}
 		}
-		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: min(free, maxFetch), Wait: wait, Start: opts.Start})
+		ds, err := c.Fetch(ctx, topic, group, FetchOptions{Max: min(free, maxFetch), Wait: wait, Start: opts.Start, MaxBytes: opts.MaxBytes})
 		if err != nil {
 			for range free {
 				<-slots

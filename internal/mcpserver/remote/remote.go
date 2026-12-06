@@ -156,7 +156,7 @@ func (b *Backend) Extend(ctx context.Context, topic, group string, its []mcpserv
 	return mcpserver.ExtendResult{Extended: r.Extended, NotPending: r.NotPending}, wrap(err)
 }
 
-func (b *Backend) Peek(ctx context.Context, topic string, from int64, limit int) ([]mcpserver.Message, error) {
+func (b *Backend) Peek(ctx context.Context, topic string, from int64, limit int, _ int64) ([]mcpserver.Message, error) {
 	ms, err := b.c.Peek(ctx, topic, client.PeekOptions{From: from, Max: limit})
 	if err != nil {
 		return nil, wrap(err)

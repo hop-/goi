@@ -212,9 +212,9 @@ func replayed(dlq string, m Message) NewMessage {
 
 // Peek returns up to limit messages of a topic from offset from (0: the
 // earliest) without touching any group (spec §4.4). limit is 1–1,000 (0
-// means 1), and the result stops at MaxFetchBytes with at least one
-// message (R-21).
-func (b *Broker) Peek(ctx context.Context, topic string, from int64, limit int) ([]Message, error) {
+// means 1), and the result stops at min(maxBytes, MaxFetchBytes) bytes
+// (maxBytes 0: MaxFetchBytes) with at least one message (R-21, R-39).
+func (b *Broker) Peek(ctx context.Context, topic string, from int64, limit int, maxBytes int64) ([]Message, error) {
 	const op = "peek"
 	if err := b.authorize(ctx, op, ActionRead, Resource{Topic: topic}); err != nil {
 		return nil, err
@@ -231,7 +231,10 @@ func (b *Broker) Peek(ctx context.Context, topic string, from int64, limit int) 
 	if from < 0 {
 		return nil, fmt.Errorf("%s: %w: from_offset %d must not be negative", op, ErrInvalidArgument, from)
 	}
-	msgs, err := b.store.ReadRange(ctx, topic, from, limit, b.opts.MaxFetchBytes)
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("%s: %w: max bytes %d must not be negative", op, ErrInvalidArgument, maxBytes)
+	}
+	msgs, err := b.store.ReadRange(ctx, topic, from, limit, b.byteBound(maxBytes))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}

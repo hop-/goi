@@ -45,7 +45,10 @@ type Backend interface {
 	Ack(ctx context.Context, topic, group string, items []AckItem) (AckResult, error)
 	Nack(ctx context.Context, req NackRequest) (NackResult, error)
 	Extend(ctx context.Context, topic, group string, items []AckItem) (ExtendResult, error)
-	Peek(ctx context.Context, topic string, from int64, limit int) ([]Message, error)
+	// Peek reads messages; maxBytes bounds the result like
+	// FetchRequest.MaxBytes (0: the server's bound). The tools trim the
+	// result to it either way.
+	Peek(ctx context.Context, topic string, from int64, limit int, maxBytes int64) ([]Message, error)
 	ListTopics(ctx context.Context) ([]TopicInfo, error)
 	TopicStats(ctx context.Context, topic string) (TopicStats, error)
 	ListGroups(ctx context.Context, topic string) ([]GroupInfo, error)

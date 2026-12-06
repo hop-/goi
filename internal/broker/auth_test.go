@@ -81,7 +81,7 @@ func authCases() []struct {
 			return err
 		}},
 		{"Peek", broker.ActionRead, topic, func(ctx context.Context, b *broker.Broker) error {
-			_, err := b.Peek(ctx, "t", 0, 1)
+			_, err := b.Peek(ctx, "t", 0, 1, 0)
 			return err
 		}},
 		{"ListTopics", broker.ActionRead, broker.Resource{}, func(ctx context.Context, b *broker.Broker) error {
