@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -188,32 +190,78 @@ func serverEnv(t *testing.T) map[string]string {
 	}
 }
 
+// syncBuffer is a bytes.Buffer safe for a server goroutine to write while
+// the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type serverResult struct {
+	code int
+	logs string
+}
+
+// startServer runs the CLI with args until ctx ends and returns once the
+// logs hold every string in ready (the listeners' "listening" lines), so
+// tests wait for the server instead of sleeping. It fails the test if the
+// server exits first or isn't ready within 10 s.
+func startServer(t *testing.T, ctx context.Context, env map[string]string, ready []string, args ...string) <-chan serverResult {
+	t.Helper()
+	logs := &syncBuffer{}
+	res := make(chan serverResult, 1)
+	go func() {
+		var out bytes.Buffer
+		code := execute(ctx, args, func(k string) string { return env[k] }, &out, logs)
+		res <- serverResult{code, logs.String()}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got := logs.String()
+		missing := false
+		for _, want := range ready {
+			if !strings.Contains(got, want) {
+				missing = true
+			}
+		}
+		if !missing {
+			return res
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server not ready within 10 s; logs:\n%s", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestServerRunsAndStops: goi and goi app run the server until the context
 // is cancelled (as SIGINT/SIGTERM do), then exit 0 (AC-4, AC-6).
 func TestServerRunsAndStops(t *testing.T) {
 	for _, args := range [][]string{nil, {"app"}} {
 		t.Run(strings.Join(append([]string{"goi"}, args...), " "), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
-			type result struct {
-				code         int
-				stdout, logs string
-			}
-			res := make(chan result, 1)
-			go func() {
-				code, out, errOut := run(t, ctx, serverEnv(t), args...)
-				res <- result{code, out, errOut}
-			}()
-			time.Sleep(300 * time.Millisecond)
+			defer cancel()
+			res := startServer(t, ctx, serverEnv(t), []string{"transport=quic", "transport=tcp"}, args...)
 			cancel()
 			select {
 			case r := <-res:
 				if r.code != 0 {
 					t.Fatalf("exit %d:\n%s", r.code, r.logs)
 				}
-				for _, want := range []string{"transport=quic", "transport=tcp", "msg=stopped"} {
-					if !strings.Contains(r.logs, want) {
-						t.Errorf("logs lack %q:\n%s", want, r.logs)
-					}
+				if !strings.Contains(r.logs, "msg=stopped") {
+					t.Errorf("logs lack %q:\n%s", "msg=stopped", r.logs)
 				}
 			case <-time.After(15 * time.Second):
 				t.Fatal("server didn't stop within 15s")
@@ -224,16 +272,21 @@ func TestServerRunsAndStops(t *testing.T) {
 
 func TestServerFlagsOverrideEnv(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	res := make(chan string, 1)
-	go func() {
-		_, _, logs := run(t, ctx, serverEnv(t), "app", "--quic=false", "--log-format", "json")
-		res <- logs
-	}()
-	time.Sleep(300 * time.Millisecond)
+	defer cancel()
+	// With --quic=false the TCP listener is the only one, so its
+	// "listening" line means every listener is bound.
+	res := startServer(t, ctx, serverEnv(t), []string{`"transport":"tcp"`}, "app", "--quic=false", "--log-format", "json")
 	cancel()
-	logs := <-res
-	if strings.Contains(logs, `"transport":"quic"`) || !strings.Contains(logs, `"transport":"tcp"`) {
-		t.Errorf("flags not applied:\n%s", logs)
+	select {
+	case r := <-res:
+		if r.code != 0 {
+			t.Fatalf("exit %d:\n%s", r.code, r.logs)
+		}
+		if strings.Contains(r.logs, `"transport":"quic"`) || !strings.Contains(r.logs, `"msg":"stopped"`) {
+			t.Errorf("flags not applied:\n%s", r.logs)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("server didn't stop within 15s")
 	}
 }
 
@@ -352,6 +405,8 @@ func TestHealthcheck(t *testing.T) {
 		{"mcp off: nothing to probe", map[string]string{"MCP_HTTP": "false"}, nil, 0, "nothing to probe"},
 		{"mcp off flag", nil, []string{"--mcp-http=false"}, 0, "nothing to probe"},
 		{"https default url", map[string]string{"MCP_PORT": port, "TLS_CERT": "c", "TLS_KEY": "k"}, nil, 1, "https://127.0.0.1:" + port},
+		{"unspecified IPv6 host probes loopback", map[string]string{"HOST": "::", "MCP_PORT": port}, nil, 0, ""},
+		{"IPv6 host is bracketed", map[string]string{"HOST": "::1", "MCP_PORT": port, "TLS_CERT": "c", "TLS_KEY": "k"}, nil, 1, "https://[::1]:" + port},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -364,6 +419,22 @@ func TestHealthcheck(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("IPv6 loopback host", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "[::1]:0")
+		if err != nil {
+			t.Skipf("no IPv6 loopback: %v", err)
+		}
+		srv := httptest.NewUnstartedServer(ok.Config.Handler)
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+		port6 := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+		code, _, errOut := run(t, context.Background(), map[string]string{"HOST": "::1", "MCP_PORT": port6}, "healthcheck")
+		if code != 0 {
+			t.Errorf("exit %d, want 0; stderr %q", code, errOut)
+		}
+	})
 
 	t.Run("3s timeout", func(t *testing.T) {
 		begin := time.Now()
@@ -442,5 +513,23 @@ func TestHelpFlagExits0(t *testing.T) {
 	code, out, _ := run(t, context.Background(), nil, "--help")
 	if code != 0 || !strings.Contains(out, "For AI agents") {
 		t.Errorf("exit %d", code)
+	}
+}
+
+// testShutdownHook runs only after a command whose context a signal (or
+// the parent) ended, after the default signal behaviour is back (F-072's
+// e2e hook depends on that order).
+func TestShutdownHookRunsOnlyAfterStop(t *testing.T) {
+	var ran []string
+	testShutdownHook = func(w io.Writer) { ran = append(ran, "hook") }
+	t.Cleanup(func() { testShutdownHook = nil })
+
+	if code, _, _ := run(t, context.Background(), nil, "version"); code != 0 || len(ran) != 0 {
+		t.Fatalf("exit %d, hook ran %v; want 0 and no hook for a command that wasn't stopped", code, ran)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if code, _, _ := run(t, ctx, nil, "version"); code != 0 || len(ran) != 1 {
+		t.Fatalf("exit %d, hook ran %v; want 0 and one hook run after a stop", code, ran)
 	}
 }

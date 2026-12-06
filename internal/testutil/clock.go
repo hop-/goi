@@ -72,12 +72,17 @@ func (s FakeStopper) Stop() bool {
 	return true
 }
 
-// AfterFunc runs f in its own goroutine once the clock has advanced by d
-// (d <= 0: at the next Advance or Set).
+// AfterFunc runs f in its own goroutine once the clock has advanced by d.
+// With d <= 0 it starts f at once, like time.AfterFunc (and like After);
+// Stop on the returned stopper then reports false.
 func (c *FakeClock) AfterFunc(d time.Duration, f func()) FakeStopper {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := &fakeTimer{at: c.now.Add(d), fn: f}
+	if d <= 0 {
+		go f()
+		return FakeStopper{c: c, t: t}
+	}
 	c.addLocked(t)
 	return FakeStopper{c: c, t: t}
 }

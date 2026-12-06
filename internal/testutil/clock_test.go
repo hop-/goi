@@ -85,6 +85,27 @@ func TestFakeClockAfterFunc(t *testing.T) {
 	}
 }
 
+// TestFakeClockAfterFuncNonPositive: d <= 0 runs f at once, without an
+// Advance, like time.AfterFunc (F-009).
+func TestFakeClockAfterFuncNonPositive(t *testing.T) {
+	for _, d := range []time.Duration{0, -time.Second} {
+		c := NewFakeClock(t0)
+		ran := make(chan struct{})
+		s := c.AfterFunc(d, func() { close(ran) })
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("AfterFunc(%v) didn't run without an Advance", d)
+		}
+		if s.Stop() {
+			t.Errorf("AfterFunc(%v): Stop after running reported true", d)
+		}
+		if c.Waiters() != 0 {
+			t.Errorf("AfterFunc(%v): Waiters = %d, want 0", d, c.Waiters())
+		}
+	}
+}
+
 func TestFakeClockAfterFuncStop(t *testing.T) {
 	c := NewFakeClock(t0)
 	var ran atomic.Bool

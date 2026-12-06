@@ -86,6 +86,7 @@ func requireBinary(t *testing.T) {
 type server struct {
 	cmd  *exec.Cmd
 	url  string
+	log  string // the file with the process's stdout and stderr
 	done chan error
 }
 
@@ -94,20 +95,26 @@ type server struct {
 func startServer(t *testing.T, dir string) *server {
 	t.Helper()
 	requireBinary(t)
+	return startBinary(t, goiBin, dir)
+}
+
+// startBinary is startServer for the goi binary at bin.
+func startBinary(t *testing.T, bin, dir string) *server {
+	t.Helper()
 	port := testutil.FreeTCPPort(t)
 	logf, err := os.Create(filepath.Join(dir, fmt.Sprintf("server-%d.log", port)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { logf.Close() })
-	cmd := exec.Command(goiBin, "app",
+	cmd := exec.Command(bin, "app",
 		"--storage", "sqlite", "-R", dir, "--host", "127.0.0.1",
 		"--quic=false", "--tcp-port", strconv.Itoa(port), "--mcp-http=false", "--log-level", "warn")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting goi: %v", err)
 	}
-	s := &server{cmd: cmd, url: "tcp://127.0.0.1:" + strconv.Itoa(port), done: make(chan error, 1)}
+	s := &server{cmd: cmd, url: "tcp://127.0.0.1:" + strconv.Itoa(port), log: logf.Name(), done: make(chan error, 1)}
 	go func() { s.done <- cmd.Wait() }()
 	t.Cleanup(func() {
 		if err := cmd.Process.Kill(); err == nil {

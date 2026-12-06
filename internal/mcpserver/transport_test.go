@@ -40,7 +40,8 @@ func httpSession(t *testing.T, url string, hc *http.Client) *mcp.ClientSession {
 // R-26 for MCP: Drain ends a waiting fetch with an empty result; a fetch
 // without a wait is unaffected.
 func TestDrainEndsLongPoll(t *testing.T) {
-	s := newServer(t, BrokerBackend{Broker: newBroker(t, nil)}, Options{})
+	b, clk := newClockBroker(t)
+	s := newServer(t, BrokerBackend{Broker: b}, Options{})
 	cs := connect(t, s)
 	callOK(t, cs, "publish", map[string]any{"topic": "t", "messages": []any{msg("x")}}, nil)
 	callOK(t, cs, "fetch", map[string]any{"topic": "t", "group": "g"}, nil)
@@ -50,7 +51,7 @@ func TestDrainEndsLongPoll(t *testing.T) {
 		callOK(t, cs, "fetch", map[string]any{"topic": "t", "group": "g", "wait_seconds": 30}, &out)
 		done <- out
 	}()
-	time.Sleep(100 * time.Millisecond) // let the fetch wait
+	waitParked(t, clk, 1) // the fetch is waiting
 	if s.Draining() {
 		t.Fatal("draining before Drain")
 	}
@@ -77,11 +78,12 @@ func TestDrainEndsLongPoll(t *testing.T) {
 
 // A long poll that a new message wakes returns it.
 func TestLongPollWakes(t *testing.T) {
-	cs, b := session(t, Options{})
+	b, clk := newClockBroker(t)
+	cs := connect(t, newServer(t, BrokerBackend{Broker: b}, Options{}))
 	callOK(t, cs, "publish", map[string]any{"topic": "t", "messages": []any{msg("x")}}, nil)
 	callOK(t, cs, "fetch", map[string]any{"topic": "t", "group": "g"}, nil)
 	go func() {
-		time.Sleep(100 * time.Millisecond)
+		clk.BlockUntil(1) // the fetch below is waiting (no t.Fatal off the test goroutine)
 		_, _ = b.Publish(context.Background(), "t", []NewMessage{{Payload: []byte("y")}})
 	}()
 	var out FetchOutput

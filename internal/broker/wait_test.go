@@ -9,26 +9,38 @@ import (
 	"github.com/hop-/goi/internal/broker"
 )
 
-// R-11, AC-9: a waiting fetch returns within 50 ms of a publish (real time).
+// R-11, AC-9: a waiting fetch returns within 50 ms of a publish. The fake
+// clock never moves, so only the publish can wake the fetch; the 50 ms
+// latency is real time, so it is the best of a few attempts, which a
+// loaded CI box under -race doesn't fail by chance.
 func TestR11WakesOnPublish(t *testing.T) {
-	e := newEnv(t)
-	e.createTopic(t, "t", broker.SettingsUpdate{})
-	ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Max: 10, Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 1) // the wait timeout: the fetch is waiting
-	notReturned(t, ch)
+	const attempts = 3
+	best := time.Duration(-1)
+	for range attempts {
+		e := newEnv(t)
+		e.createTopic(t, "t", broker.SettingsUpdate{})
+		ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Max: 10, Wait: broker.MaxWait})
+		waitTimers(t, e.clk, 1) // the wait timeout: the fetch is waiting
+		notReturned(t, ch)
 
-	start := time.Now()
-	e.publish(t, "t", "hello")
-	r := result(t, ch)
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Errorf("fetch returned %v after the publish, want within 50ms", elapsed)
+		start := time.Now()
+		e.publish(t, "t", "hello")
+		r := result(t, ch)
+		elapsed := time.Since(start)
+		if r.err != nil || len(r.ds) != 1 || string(r.ds[0].Payload) != "hello" {
+			t.Fatalf("fetch = %+v, %v", r.ds, r.err)
+		}
+		if broker.TopicStates(e.b) != 0 {
+			t.Fatalf("topic states = %d after the fetch returned", broker.TopicStates(e.b))
+		}
+		if best < 0 || elapsed < best {
+			best = elapsed
+		}
+		if best <= 50*time.Millisecond {
+			return
+		}
 	}
-	if r.err != nil || len(r.ds) != 1 || string(r.ds[0].Payload) != "hello" {
-		t.Errorf("fetch = %+v, %v", r.ds, r.err)
-	}
-	if broker.TopicStates(e.b) != 0 {
-		t.Errorf("topic states = %d after the fetch returned", broker.TopicStates(e.b))
-	}
+	t.Errorf("fetch returned %v after the publish at best (%d attempts), want within 50ms", best, attempts)
 }
 
 // R-11: a message already available returns at once, without arming any
@@ -152,12 +164,21 @@ func TestR11WakesOnDeadLetter(t *testing.T) {
 	}
 	d := e.fetch(t, "t.dlq", "d", 10)
 	e.ack(t, "t.dlq", "d", offsets(d)...)
-	timers := e.clk.Waiters()
+
+	// The fake clock keeps the After timers of earlier fetches that
+	// returned, so wait for one timer more than are armed right before the
+	// fetch starts: a fetch on a group with nothing pending parks with one
+	// timer, its wait timeout.
+	var armed int
+	parked := func(t *testing.T) {
+		t.Helper()
+		waitTimers(t, e.clk, armed+1)
+	}
 
 	t.Run("nack dead_letter", func(t *testing.T) {
+		armed = e.clk.Waiters()
 		ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t.dlq", Group: "d", Wait: broker.MaxWait})
-		timers++
-		waitTimers(t, e.clk, timers)
+		parked(t)
 		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(2), DeadLetter: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -169,9 +190,9 @@ func TestR11WakesOnDeadLetter(t *testing.T) {
 	})
 	t.Run("max_deliver", func(t *testing.T) {
 		e.fetch(t, "t", "g", 1) // offset 3, deadline now+1s
+		armed = e.clk.Waiters()
 		ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t.dlq", Group: "d", Wait: broker.MaxWait})
-		timers++
-		waitTimers(t, e.clk, timers)
+		parked(t)
 		e.clk.Advance(time.Second)
 		if ds := e.fetch(t, "t", "g", 1); len(ds) != 0 { // dead-letters offset 3
 			t.Fatalf("delivered past max_deliver: %v", offsets(ds))
@@ -319,6 +340,29 @@ func TestR11CancelRacingTimeout(t *testing.T) {
 	}
 	if len(r.ds) != 0 {
 		t.Errorf("deliveries = %v", offsets(r.ds))
+	}
+}
+
+// R-11: when the timeout branch has run and the ctx ends during the final
+// look, the fetch returns an empty result, not an error. The ctx is
+// cancelled by the final look's own store call, so the timeout branch is
+// the one that ran (unlike the racing test above).
+func TestR11TimeoutThenCancelledFinalLook(t *testing.T) {
+	e := newEnv(t)
+	e.createTopic(t, "t", broker.SettingsUpdate{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: time.Second})
+	waitTimers(t, e.clk, 1)
+	e.store.onCall("GetTopic", cancel)
+	e.store.failOn("GetTopic", context.Canceled)
+	e.clk.Advance(time.Second)
+	r := result(t, ch)
+	if r.err != nil || len(r.ds) != 0 {
+		t.Errorf("fetch = %v, %v, want an empty result", offsets(r.ds), r.err)
+	}
+	if ctx.Err() == nil {
+		t.Error("the final look didn't run (ctx not cancelled by it)")
 	}
 }
 

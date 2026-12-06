@@ -39,6 +39,91 @@ func newBroker(t *testing.T, mutate ...func(*broker.Options)) *broker.Broker {
 	return b
 }
 
+// parkClock is a minimal fake broker.Clock (internal/testutil imports this
+// package, so its FakeClock can't be used here). Time stands still until
+// Advance; Timers tells how many After timers are pending, so a test can
+// wait until a long poll is parked instead of sleeping.
+type parkClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []parkTimer
+}
+
+type parkTimer struct {
+	at time.Time
+	ch chan time.Time
+}
+
+func (c *parkClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *parkClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	if d <= 0 {
+		ch <- c.now
+		return ch
+	}
+	c.timers = append(c.timers, parkTimer{at: c.now.Add(d), ch: ch})
+	return ch
+}
+
+// Advance moves the clock by d and fires the timers that are due.
+func (c *parkClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	rest := c.timers[:0]
+	for _, tm := range c.timers {
+		if tm.at.After(c.now) {
+			rest = append(rest, tm)
+			continue
+		}
+		tm.ch <- c.now // buffered
+	}
+	c.timers = rest
+}
+
+func (c *parkClock) pending() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.timers)
+}
+
+// newClockBroker returns a broker over a fresh memory store whose long
+// polls wait on a parkClock: their wait never ends until the test advances
+// the clock, and waitParked tells when they are waiting.
+func newClockBroker(t *testing.T) (*broker.Broker, *parkClock) {
+	t.Helper()
+	store := memory.New()
+	t.Cleanup(func() { _ = store.Close() })
+	opts := broker.DefaultOptions()
+	opts.Logger = slog.New(slog.DiscardHandler)
+	clk := &parkClock{now: time.Unix(1_700_000_000, 0)}
+	b, err := broker.New(store, clk, nil, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, clk
+}
+
+// waitParked polls until the clock has n pending timers: a fetch on a
+// group with nothing pending parks with one, its wait timeout.
+func waitParked(t *testing.T, clk *parkClock, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for clk.pending() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d parked long polls (clock timers: %d)", n, clk.pending())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func newHandler(b Broker) *SessionHandler {
 	return &SessionHandler{Broker: b, ServerVersion: "v-test", Log: slog.New(slog.DiscardHandler)}
 }
@@ -343,11 +428,12 @@ func TestR28HandshakeOverTheWire(t *testing.T) {
 func TestR24OutOfOrderResponses(t *testing.T) {
 	for _, tc := range transports() {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := startServer(t, tc, newHandler(newBroker(t)))
+			b, clk := newClockBroker(t)
+			srv := startServer(t, tc, newHandler(b))
 			c := srv.connect(t, nil)
 			c.call(t, 1, &goiv1.Frame{Body: &goiv1.Frame_CreateTopic{CreateTopic: &goiv1.CreateTopic{Topic: "t"}}})
 			c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 10000}}})
-			time.Sleep(50 * time.Millisecond) // let the fetch start waiting
+			waitParked(t, clk, 1) // the fetch is waiting
 			c.send(t, &goiv1.Frame{RequestId: 3, Body: &goiv1.Frame_Publish{Publish: &goiv1.Publish{Topic: "t", Messages: []*goiv1.NewMessage{{Payload: []byte("x")}}}}})
 			first, second := c.next(t), c.next(t)
 			if first.GetRequestId() != 3 || first.GetPublishResult() == nil {
@@ -395,7 +481,7 @@ func TestR24ConcurrentRequests(t *testing.T) {
 // R-24: beyond MAX_INFLIGHT_REQUESTS the server stops reading until a
 // request finishes.
 func TestR24InflightLimitStopsReading(t *testing.T) {
-	b := newBroker(t)
+	b, clk := newClockBroker(t)
 	if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
 		t.Fatal(err)
 	}
@@ -407,11 +493,14 @@ func TestR24InflightLimitStopsReading(t *testing.T) {
 	c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
 	c.send(t, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 9}}})
 	// F-005: the Ping behind the request waiting for a slot is still
-	// read and answered, well within the fetch's 1.5 s wait; the request
-	// itself waits for the fetch (R-24).
+	// read and answered while the fetch waits (its fake-clock wait ends
+	// only when the test advances it); the request itself waits for the
+	// fetch (R-24).
 	if f := c.next(t); f.GetPong().GetNonce() != 9 {
 		t.Fatalf("first answer = %v, want the pong (control frames are read while a request waits for a slot)", f)
 	}
+	waitParked(t, clk, 1)
+	clk.Advance(1500 * time.Millisecond)
 	if f := c.next(t); f.GetRequestId() != 1 || f.GetFetchResult() == nil {
 		t.Fatalf("second answer = %v, want the fetch (the list waits for a free slot)", f)
 	}
@@ -424,7 +513,7 @@ func TestR24InflightLimitStopsReading(t *testing.T) {
 // waits for it to start and the reader stops reading: a Ping behind that
 // second request is answered only once a slot frees.
 func TestR24SecondWaitingRequestStopsReading(t *testing.T) {
-	b := newBroker(t)
+	b, clk := newClockBroker(t)
 	if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
 		t.Fatal(err)
 	}
@@ -436,6 +525,15 @@ func TestR24SecondWaitingRequestStopsReading(t *testing.T) {
 	c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
 	c.send(t, &goiv1.Frame{RequestId: 3, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
 	c.send(t, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 9}}})
+	waitParked(t, clk, 1)
+	// The fetch waits until the clock moves, so nothing may be answered
+	// yet; a wrongly read Ping would show up here.
+	select {
+	case f := <-c.frames:
+		t.Fatalf("answer %v while the fetch holds the only slot", f)
+	case <-time.After(100 * time.Millisecond):
+	}
+	clk.Advance(300 * time.Millisecond)
 	if f := c.next(t); f.GetRequestId() != 1 || f.GetFetchResult() == nil {
 		t.Fatalf("first answer = %v, want the fetch (nothing behind the second waiting request is read)", f)
 	}
@@ -469,11 +567,13 @@ func TestR25IdleTimeout(t *testing.T) {
 	for _, tc := range transports() {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHandler(newBroker(t))
-			h.IdleTimeout = 300 * time.Millisecond
+			// Pings every 100 ms for 1.2 s keep a 1 s idle timeout from
+			// firing with a wide margin, even on a loaded CI box.
+			h.IdleTimeout = time.Second
 			srv := startServer(t, tc, h)
 			c := srv.connect(t, nil)
-			for i := range 4 { // 600 ms of pings every 150 ms keep it open
-				time.Sleep(150 * time.Millisecond)
+			for i := range 12 {
+				time.Sleep(100 * time.Millisecond)
 				c.send(t, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: uint64(i)}}})
 				if f := c.next(t); f.GetPong() == nil {
 					t.Fatalf("answer = %v", f)
@@ -733,7 +833,7 @@ func TestR27RequestPanicIsolated(t *testing.T) {
 func TestR26ShutdownGoAway(t *testing.T) {
 	for _, tc := range transports() {
 		t.Run(tc.name, func(t *testing.T) {
-			b := newBroker(t)
+			b, clk := newClockBroker(t)
 			if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
 				t.Fatal(err)
 			}
@@ -741,7 +841,7 @@ func TestR26ShutdownGoAway(t *testing.T) {
 			srv := startServer(t, tc, h)
 			c := srv.connect(t, nil)
 			c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 20000}}})
-			time.Sleep(50 * time.Millisecond)
+			waitParked(t, clk, 1)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -813,43 +913,59 @@ func TestShutdownIdle(t *testing.T) {
 	}
 }
 
-// A client GoAway ends the session; a client half-close lets requests in
-// flight finish and cuts long polls short.
+// A client GoAway ends the session; a client half-close (TCP and TLS
+// CloseWrite, a QUIC stream FIN) lets requests in flight finish and cuts
+// long polls short.
 func TestClientGoAwayAndHalfClose(t *testing.T) {
-	b := newBroker(t)
-	if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
-		t.Fatal(err)
-	}
-	srv := startServer(t, transports()[0], newHandler(b))
-
 	t.Run("goaway", func(t *testing.T) {
+		srv := startServer(t, transports()[0], newHandler(newBroker(t)))
 		c := srv.connect(t, nil)
 		c.send(t, &goiv1.Frame{Body: &goiv1.Frame_GoAway{GoAway: &goiv1.GoAway{}}})
 		if out := c.closed(t); len(out) != 0 {
 			t.Fatalf("frames = %v", out)
 		}
 	})
-	t.Run("half-close", func(t *testing.T) {
-		c := srv.connect(t, nil)
-		c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "h", WaitMs: 20000}}})
-		c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_TopicStats{TopicStats: &goiv1.TopicStats{Topic: "t"}}})
-		time.Sleep(50 * time.Millisecond)
-		if err := c.rw.(*net.TCPConn).CloseWrite(); err != nil {
-			t.Fatal(err)
-		}
-		begin := time.Now()
-		out := c.closed(t)
-		ids := map[uint64]string{}
-		for _, f := range out {
-			ids[f.GetRequestId()] = wire.BodyName(f)
-		}
-		if ids[1] != "fetch_result" || ids[2] != "topic_stats_result" {
-			t.Fatalf("answers after half-close = %v", ids)
-		}
-		if d := time.Since(begin); d > 3*time.Second {
-			t.Errorf("long poll not cut short: %v", d)
-		}
-	})
+	for _, tc := range transports() {
+		t.Run("half-close/"+tc.name, func(t *testing.T) {
+			b, clk := newClockBroker(t)
+			if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
+				t.Fatal(err)
+			}
+			srv := startServer(t, tc, newHandler(b))
+			c := srv.connect(t, nil)
+			c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "h", WaitMs: 20000}}})
+			c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_TopicStats{TopicStats: &goiv1.TopicStats{Topic: "t"}}})
+			waitParked(t, clk, 1)
+			if err := closeWrite(c.rw); err != nil {
+				t.Fatal(err)
+			}
+			begin := time.Now()
+			out := c.closed(t)
+			ids := map[uint64]string{}
+			for _, f := range out {
+				ids[f.GetRequestId()] = wire.BodyName(f)
+			}
+			if ids[1] != "fetch_result" || ids[2] != "topic_stats_result" {
+				t.Fatalf("answers after half-close = %v", ids)
+			}
+			if d := time.Since(begin); d > 3*time.Second {
+				t.Errorf("long poll not cut short: %v", d)
+			}
+		})
+	}
+}
+
+// closeWrite half-closes a test client's connection: CloseWrite for TCP
+// and TLS (close_notify, then FIN), the stream's send side (FIN) for QUIC.
+func closeWrite(rw io.ReadWriteCloser) error {
+	switch c := rw.(type) {
+	case interface{ CloseWrite() error }:
+		return c.CloseWrite()
+	case quicClient:
+		return c.Stream.Close() // closes only the send direction
+	default:
+		return fmt.Errorf("can't half-close a %T", rw)
+	}
 }
 
 // Conversion edge cases.
@@ -898,7 +1014,7 @@ func (c *panicConn) Read(p []byte) (int, error) {
 // and long polls before waiting for them, so the recovered panic doesn't
 // wait out a long poll.
 func TestReadLoopPanicCancelsLongPoll(t *testing.T) {
-	b := newBroker(t)
+	b, clk := newClockBroker(t)
 	if _, err := b.CreateTopic(context.Background(), "t", broker.SettingsUpdate{}); err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +1033,7 @@ func TestReadLoopPanicCancelsLongPoll(t *testing.T) {
 	}
 	c := startClient(clientEnd, w)
 	c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 30000}}})
-	time.Sleep(100 * time.Millisecond) // the fetch is waiting now
+	waitParked(t, clk, 1) // the fetch is waiting now
 	pc.armed.Store(true)
 	begin := time.Now()
 	// The server panics mid-frame, so the rest of this write may fail.

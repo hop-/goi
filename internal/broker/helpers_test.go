@@ -235,6 +235,7 @@ type spyStore struct {
 
 	mu       sync.Mutex
 	fail     map[string]error
+	hooks    map[string]func() // run on a call, before the store does it
 	changes  []broker.GroupChange
 	byMethod map[string]int
 }
@@ -248,15 +249,30 @@ func (s *spyStore) failOn(method string, err error) {
 	s.fail[method] = err
 }
 
+// onCall runs f on every later call of method, before the call's error
+// (failOn) is returned or the store runs it.
+func (s *spyStore) onCall(method string, f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hooks == nil {
+		s.hooks = map[string]func(){}
+	}
+	s.hooks[method] = f
+}
+
 func (s *spyStore) hit(method string) error {
 	s.calls.Add(1)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.byMethod == nil {
 		s.byMethod = map[string]int{}
 	}
 	s.byMethod[method]++
-	return s.fail[method]
+	hook, err := s.hooks[method], s.fail[method]
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
 }
 
 // methodCalls returns how many times each Store method was called since
