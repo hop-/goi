@@ -46,8 +46,10 @@ or retention). Tests wait for state rather than real time: a long poll is
     10 s (what `docker stop` relies on);
   - `TestSecondSignalEndsSlowShutdown` builds a second binary with
     `-tags goi_e2e`, whose test-only hook (`internal/cmd/slowstop_e2e.go`)
-    blocks the shutdown after the server stopped, and checks that a second
-    SIGTERM kills the process.
+    blocks at the end of the server's shutdown, inside the command, and
+    checks that a second SIGTERM kills the process. The hook leaves signal
+    handling alone, so the test fails if `execute` stops restoring the
+    default handler after the first signal.
 
   The package needs no build tag; `-short` skips the builds and these tests.
 - **Examples:** `examples/producer` and `examples/consumer` have smoke

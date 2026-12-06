@@ -41,9 +41,9 @@ func TestSIGTERMExitsZero(t *testing.T) {
 // TestSecondSignalEndsSlowShutdown (F-006, F-072): once the first SIGTERM
 // started the shutdown, a second SIGTERM ends the process even though the
 // shutdown is still running. The binary is built with -tags goi_e2e, whose
-// hook (internal/cmd/slowstop_e2e.go) blocks the shutdown after the server
-// stopped and prints a marker line, so the test sends the second signal
-// at a known point instead of racing a real slow shutdown.
+// hook (internal/cmd/slowstop_e2e.go) blocks at the end of the shutdown,
+// inside the command, and prints a marker line, so the test sends the
+// second signal at a known point instead of racing a real slow shutdown.
 func TestSecondSignalEndsSlowShutdown(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("SIGTERM cannot be sent to a process on Windows")
@@ -78,20 +78,31 @@ func TestSecondSignalEndsSlowShutdown(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	if err := srv.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("sending the second SIGTERM: %v", err)
-	}
-	select {
-	case err := <-srv.done:
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) {
-			t.Fatalf("goi ended with %v, want death by SIGTERM", err)
+	// The hook leaves signal handling alone: only execute's
+	// context.AfterFunc(ctx, stop), which runs on its own goroutine after the
+	// first signal, makes SIGTERM fatal again. Send it until the process
+	// ends, so that goroutine's scheduling can't make the test flaky; a
+	// regression swallows every one of them.
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		if err := srv.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Fatalf("sending the second SIGTERM: %v", err)
 		}
-		ws, ok := exit.Sys().(syscall.WaitStatus)
-		if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
-			t.Fatalf("goi ended with %v, want death by SIGTERM", err)
+		select {
+		case err := <-srv.done:
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("goi ended with %v, want death by SIGTERM", err)
+			}
+			ws, ok := exit.Sys().(syscall.WaitStatus)
+			if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+				t.Fatalf("goi ended with %v, want death by SIGTERM", err)
+			}
+			return
+		case <-time.After(200 * time.Millisecond):
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the second SIGTERM didn't end the slow shutdown within 10 s")
+		if time.Now().After(deadline) {
+			t.Fatal("a second SIGTERM didn't end the slow shutdown within 10 s")
+		}
 	}
 }

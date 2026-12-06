@@ -102,21 +102,9 @@ func execute(ctx context.Context, args []string, env func(string) string, stdout
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
-	err = root.ExecuteContext(ctx)
-	if testShutdownHook != nil && ctx.Err() != nil {
-		stop() // the default signal behaviour is back before the hook runs
-		testShutdownHook(stderr)
-	}
-	if err != nil {
+	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(stderr, "Error:", err)
 		return 1
 	}
 	return 0
 }
-
-// testShutdownHook, when set, runs after a command that a signal (or the
-// parent context) stopped, as a slow last step of the shutdown. Only the
-// goi_e2e build tag sets it (slowstop_e2e.go), so test/e2e can prove that
-// a second SIGINT or SIGTERM ends a slow shutdown; it is nil in every
-// normal build.
-var testShutdownHook func(stderr io.Writer)

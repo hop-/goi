@@ -56,4 +56,4 @@ User-facing docs: [`README.md`](README.md), [`TESTING.md`](TESTING.md) (test lay
 | `client/` | Public Go client (`Dial`, `Publish`, `Fetch`, `Consume`, admin) |
 | `internal/mcpserver/`, `internal/payload/` | MCP tools, HTTP/stdio, docs resources; text/base64 payloads |
 | `internal/docs/topics/` | Embedded agent docs (`goi docs`, `goi://docs/<topic>`) |
-| `test/e2e/`, `test/rules/` | Real-process tests (kill, SIGTERM); rule map check |
+| `test/e2e/`, `test/rules/` | Real-process tests (kill, SIGTERM, second SIGTERM via the `goi_e2e` tag's hook); rule map check |

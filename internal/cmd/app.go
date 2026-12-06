@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"io"
 	"log/slog"
 
 	"github.com/hop-/goi/internal/app"
@@ -54,5 +55,18 @@ func runServer(cmd *cobra.Command, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	return a.Run(cmd.Context())
+	err = a.Run(cmd.Context())
+	if testShutdownHook != nil && cmd.Context().Err() != nil {
+		testShutdownHook(cmd.ErrOrStderr())
+	}
+	return err
 }
+
+// testShutdownHook, when set, runs at the end of a server shutdown that a
+// signal (or the parent context) started, while the command is still
+// running, as a slow last step. It does nothing to signal handling: only
+// execute's context.AfterFunc(ctx, stop) lets a second signal end it. Only
+// the goi_e2e build tag sets it (slowstop_e2e.go), so test/e2e can prove
+// that a second SIGINT or SIGTERM ends a slow shutdown; it is nil in every
+// normal build.
+var testShutdownHook func(stderr io.Writer)

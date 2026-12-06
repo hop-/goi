@@ -63,7 +63,9 @@ protocol from the SDK. `goi version --json` reports all three.
   SIGKILL durability (`TestR12KillLosesNoAcknowledgedPublish`), SIGTERM exit 0
   (`TestSIGTERMExitsZero`), and a second SIGTERM ending a slow shutdown
   (`TestSecondSignalEndsSlowShutdown`, which builds a second binary with `-tags goi_e2e`: that tag
-  compiles `internal/cmd/slowstop_e2e.go`, whose `testShutdownHook` blocks the shutdown; normal
+  compiles `internal/cmd/slowstop_e2e.go`, which sets `testShutdownHook` (called by `runServer`,
+  `app.go`, at the end of a signal-started shutdown) to block; the hook leaves signal handling
+  alone, so only `execute`'s `context.AfterFunc(ctx, stop)` lets the second signal through; normal
   builds never set the hook). `-short` skips the build and these tests.
 - Timing: tests wait for state, not for real time. Long polls run on a fake clock
   (`testutil.FakeClock`; `parkClock` in `internal/server`, which can't import testutil) and tests

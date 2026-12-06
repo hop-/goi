@@ -516,20 +516,29 @@ func TestHelpFlagExits0(t *testing.T) {
 	}
 }
 
-// testShutdownHook runs only after a command whose context a signal (or
-// the parent) ended, after the default signal behaviour is back (F-072's
-// e2e hook depends on that order).
+// testShutdownHook runs at the end of a server shutdown that the context
+// (a signal) started, and not when the server fails to start; it never
+// touches signal handling (F-072's e2e test relies on that).
 func TestShutdownHookRunsOnlyAfterStop(t *testing.T) {
-	var ran []string
-	testShutdownHook = func(w io.Writer) { ran = append(ran, "hook") }
+	var mu sync.Mutex
+	ran := 0
+	testShutdownHook = func(io.Writer) { mu.Lock(); ran++; mu.Unlock() }
 	t.Cleanup(func() { testShutdownHook = nil })
+	hookRuns := func() int { mu.Lock(); defer mu.Unlock(); return ran }
 
-	if code, _, _ := run(t, context.Background(), nil, "version"); code != 0 || len(ran) != 0 {
-		t.Fatalf("exit %d, hook ran %v; want 0 and no hook for a command that wasn't stopped", code, ran)
+	if code, _, _ := run(t, context.Background(), serverEnv(t), "app", "--tcp=false", "--quic=false"); code != 1 || hookRuns() != 0 {
+		t.Fatalf("exit %d, hook ran %d times; want 1 and no hook for a server that never started", code, hookRuns())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res := startServer(t, ctx, serverEnv(t), []string{"transport=tcp"}, "app", "--quic=false")
 	cancel()
-	if code, _, _ := run(t, ctx, nil, "version"); code != 0 || len(ran) != 1 {
-		t.Fatalf("exit %d, hook ran %v; want 0 and one hook run after a stop", code, ran)
+	select {
+	case r := <-res:
+		if r.code != 0 || hookRuns() != 1 {
+			t.Fatalf("exit %d, hook ran %d times; want 0 and one run after the shutdown:\n%s", r.code, hookRuns(), r.logs)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("server didn't stop within 15s")
 	}
 }
