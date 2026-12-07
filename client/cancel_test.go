@@ -13,7 +13,12 @@ import (
 )
 
 // readUntil reads frames from the client until one matches, skipping
-// keepalive pings and others; nil when the connection ends first.
+// keepalive pings and others; nil when the connection ends first. The
+// client's writer picks among ready frames at random, so a Cancel may
+// follow a request sent after it: a script that reads a Cancel and then
+// another request must accept either order (020 F-014), or, as every
+// script here does, wait for a request that only exists after the frame
+// it read (a give-back Nack follows the answer the script wrote).
 func readUntil(t *testing.T, conn net.Conn, match func(*goiv1.Frame) bool) *goiv1.Frame {
 	t.Helper()
 	for {
@@ -169,10 +174,12 @@ func TestR38AbandonRacesAnswer(t *testing.T) {
 	// The answer removed the request from pending (as answer does, which
 	// also counts an answer with deliveries in receiving until its call
 	// takes it, F-021) and its send on the result channel is still to come.
-	ch := make(chan result, 1)
+	// The channel is unbuffered, so the send completes only when abandon
+	// receives it: abandon must wait for the racing answer, with no sleep
+	// to order the two (019 F-032).
+	ch := make(chan result)
 	c.locked(func() { c.receiving++ })
 	go func() {
-		time.Sleep(100 * time.Millisecond)
 		ch <- result{f: &goiv1.Frame{Body: &goiv1.Frame_FetchResult{FetchResult: &goiv1.FetchResult{
 			Deliveries: []*goiv1.Delivery{{Offset: 1, DeliveryCount: 2}},
 		}}}}

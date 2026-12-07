@@ -9,7 +9,7 @@ import (
 
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/store/memory"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -57,28 +57,15 @@ func connect(t *testing.T, s *Server) *mcp.ClientSession {
 
 // session returns a client session to a fresh broker-backed server.
 // newClockBroker is newBroker on a fake clock: long polls never time out
-// until the test advances it, and waitParked tells when one is waiting.
-func newClockBroker(t *testing.T) (*broker.Broker, *testutil.FakeClock) {
+// until the test advances it, and clk.WaitTimers tells when one is waiting.
+func newClockBroker(t *testing.T) (*broker.Broker, *fakeclock.Clock) {
 	t.Helper()
-	clk := testutil.NewFakeClock(time.Unix(1_700_000_000, 0))
+	clk := fakeclock.New(time.Unix(1_700_000_000, 0))
 	b, err := broker.New(memory.New(), clk, nil, broker.DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return b, clk
-}
-
-// waitParked waits until the fake clock has at least n timers: a waiting
-// fetch arms its wait timeout before it parks.
-func waitParked(t *testing.T, clk *testutil.FakeClock, n int) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for clk.Waiters() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for a parked long poll (clock timers: %d)", clk.Waiters())
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 func session(t *testing.T, opts Options) (*mcp.ClientSession, *broker.Broker) {

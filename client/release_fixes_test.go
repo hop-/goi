@@ -48,7 +48,9 @@ func TestF010AbandonedEntryExpires(t *testing.T) {
 		<-fetched
 		cancel()
 	}()
-	if _, err := c.Fetch(ctx, "t", "g", FetchOptions{Wait: time.Second}); !errors.Is(err, context.Canceled) {
+	// The entry lives for the wait plus the 50 ms grace: a 3 s wait leaves
+	// the check below seconds of headroom (020 F-012).
+	if _, err := c.Fetch(ctx, "t", "g", FetchOptions{Wait: 3 * time.Second}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Fetch = %v", err)
 	}
 	var n int
@@ -92,13 +94,11 @@ func TestF010AnswerBeforeExpiryStopsTimer(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(testCtx(t))
 	defer cancel2()
 	go func() {
-		// Give up once the request is on the wire: the hand-off finished.
-		waitFor(t, "the fetch to be sent", func() bool {
-			var sent bool
-			c.locked(func() { sent = len(c.pending) == 1 && c.sending == 0 })
-			return sent
-		})
-		cancel2()
+		// Give up once the request is on the wire.
+		defer cancel2()
+		if f.nextOnWire() == nil {
+			t.Error("the fetch never reached the server")
+		}
 	}()
 	if _, err := c.Fetch(ctx2, "t", "g", FetchOptions{Wait: 10 * time.Second}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Fetch = %v", err)
@@ -234,7 +234,9 @@ func (h *logRecorder) take() []slog.Record {
 // F-021: an abandoned fetch answered after Shutdown's half-close (the
 // grace passed: the server ignored the Cancel) can't be given back; the
 // client logs it (WithLogger), with the topic, group and count, and sends
-// nothing more.
+// nothing more. This is also 019 F-023's answer after releaseGrace: once
+// the grace ends, Shutdown half-closes, so a later answer always meets a
+// half-closed connection.
 func TestF021AnswerAfterHalfCloseLogged(t *testing.T) {
 	listed := make(chan struct{})
 	afterEOF := make(chan *goiv1.Frame, 1) // a frame between the ListTopics and the half-close
@@ -281,12 +283,10 @@ func TestF021AnswerAfterHalfCloseLogged(t *testing.T) {
 	c := dial(t, f.url, WithLogger(slog.New(logs)))
 	ctx, cancel := context.WithCancel(testCtx(t))
 	go func() {
-		waitFor(t, "the fetch to be sent", func() bool {
-			var sent bool
-			c.locked(func() { sent = len(c.pending) == 1 && c.sending == 0 })
-			return sent
-		})
-		cancel()
+		defer cancel()
+		if f.nextOnWire() == nil { // the fetch is on the wire
+			t.Error("the fetch never reached the server")
+		}
 	}()
 	if _, err := c.Fetch(ctx, "t", "g", FetchOptions{Wait: 20 * time.Second}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Fetch = %v", err)

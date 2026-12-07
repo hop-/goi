@@ -3,7 +3,7 @@ package broker
 import "time"
 
 // Clock is the broker's source of time: deadlines, retention and long
-// polls all use it, so tests drive them with testutil.FakeClock instead of
+// polls all use it, so tests drive them with fakeclock.Clock instead of
 // sleeping.
 type Clock interface {
 	Now() time.Time

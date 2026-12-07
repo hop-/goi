@@ -12,7 +12,7 @@ import (
 
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/store/memory"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 )
 
 // t0 is the start of every fake clock, at millisecond precision.
@@ -21,7 +21,7 @@ var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 // env is a broker over a spied memory store with a fake clock.
 type env struct {
 	b     *broker.Broker
-	clk   *testutil.FakeClock
+	clk   *fakeclock.Clock
 	store *spyStore
 	mem   *memory.Store
 	logs  *recordHandler
@@ -49,7 +49,7 @@ func newEnv(t *testing.T, mutate ...func(*broker.Options)) *env {
 		}
 	})
 	spy := &spyStore{Store: mem}
-	clk := testutil.NewFakeClock(t0)
+	clk := fakeclock.New(t0)
 	b, err := broker.New(spy, clk, nil, opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -182,22 +182,6 @@ func startFetch(ctx context.Context, b *broker.Broker, req broker.FetchRequest) 
 		ch <- fetchResult{ds, err}
 	}()
 	return ch
-}
-
-// waitTimers waits until the fake clock has at least n timers, which tells
-// that a long poll (or Run) reached its wait.
-func waitTimers(t *testing.T, clk *testutil.FakeClock, n int) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		clk.BlockUntil(n)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for %d clock timers (have %d)", n, clk.Waiters())
-	}
 }
 
 // result waits for a background fetch, failing after a real-time timeout.

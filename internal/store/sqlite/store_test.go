@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/hop-/goi/internal/broker"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -565,7 +565,7 @@ func newBroker(t *testing.T, s broker.Store, clock broker.Clock) *broker.Broker 
 func TestR12CloseReopenKeepsState(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	clock := testutil.NewFakeClock(time.UnixMilli(1_760_000_000_000))
+	clock := fakeclock.New(time.UnixMilli(1_760_000_000_000))
 	s, err := Open(ctx, dir, Options{Logger: quiet})
 	if err != nil {
 		t.Fatal(err)

@@ -3,9 +3,13 @@ package testutil
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -91,5 +95,48 @@ func TestFreePorts(t *testing.T) {
 		if p <= 0 || p > 65535 {
 			t.Errorf("port %d out of range", p)
 		}
+	}
+}
+
+// fatalTB is a testing.TB whose Fatal/Fatalf record the message and end
+// the calling goroutine, as the real ones do, and whose TempDir is dir.
+type fatalTB struct {
+	testing.TB
+	dir string
+	msg string
+}
+
+func (tb *fatalTB) Helper()           {}
+func (tb *fatalTB) TempDir() string   { return tb.dir }
+func (tb *fatalTB) Fatal(args ...any) { tb.msg = fmt.Sprint(args...); runtime.Goexit() }
+func (tb *fatalTB) Fatalf(format string, args ...any) {
+	tb.msg = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+// TestSelfSignedCertWriteFails: a certificate or key that can't be written
+// fails the test with the file named, rather than returning paths that
+// don't exist.
+func TestSelfSignedCertWriteFails(t *testing.T) {
+	keyBlocked := t.TempDir()
+	if err := os.Mkdir(filepath.Join(keyBlocked, "key.pem"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, dir, want string }{
+		{"cert", filepath.Join(t.TempDir(), "missing"), "cert.pem"},
+		{"key", keyBlocked, "key.pem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := &fatalTB{TB: t, dir: tc.dir}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				SelfSignedCert(tb)
+			}()
+			<-done
+			if !strings.Contains(tb.msg, tc.want) {
+				t.Errorf("Fatalf message = %q, want %s named", tb.msg, tc.want)
+			}
+		})
 	}
 }

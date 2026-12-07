@@ -17,6 +17,7 @@ import (
 	goiv1 "github.com/hop-/goi/api/goi/v1"
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/store/memory"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 	"github.com/hop-/goi/internal/wire"
 )
 
@@ -39,89 +40,21 @@ func newBroker(t *testing.T, mutate ...func(*broker.Options)) *broker.Broker {
 	return b
 }
 
-// parkClock is a minimal fake broker.Clock (internal/testutil imports this
-// package, so its FakeClock can't be used here). Time stands still until
-// Advance; Timers tells how many After timers are pending, so a test can
-// wait until a long poll is parked instead of sleeping.
-type parkClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []parkTimer
-}
-
-type parkTimer struct {
-	at time.Time
-	ch chan time.Time
-}
-
-func (c *parkClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *parkClock) After(d time.Duration) <-chan time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ch := make(chan time.Time, 1)
-	if d <= 0 {
-		ch <- c.now
-		return ch
-	}
-	c.timers = append(c.timers, parkTimer{at: c.now.Add(d), ch: ch})
-	return ch
-}
-
-// Advance moves the clock by d and fires the timers that are due.
-func (c *parkClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-	rest := c.timers[:0]
-	for _, tm := range c.timers {
-		if tm.at.After(c.now) {
-			rest = append(rest, tm)
-			continue
-		}
-		tm.ch <- c.now // buffered
-	}
-	c.timers = rest
-}
-
-func (c *parkClock) pending() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.timers)
-}
-
 // newClockBroker returns a broker over a fresh memory store whose long
-// polls wait on a parkClock: their wait never ends until the test advances
-// the clock, and waitParked tells when they are waiting.
-func newClockBroker(t *testing.T) (*broker.Broker, *parkClock) {
+// polls wait on a fake clock: their wait never ends until the test advances
+// the clock, and clk.WaitTimers tells when they are waiting.
+func newClockBroker(t *testing.T) (*broker.Broker, *fakeclock.Clock) {
 	t.Helper()
 	store := memory.New()
 	t.Cleanup(func() { _ = store.Close() })
 	opts := broker.DefaultOptions()
 	opts.Logger = slog.New(slog.DiscardHandler)
-	clk := &parkClock{now: time.Unix(1_700_000_000, 0)}
+	clk := fakeclock.New(time.Unix(1_700_000_000, 0))
 	b, err := broker.New(store, clk, nil, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return b, clk
-}
-
-// waitParked polls until the clock has n pending timers: a fetch on a
-// group with nothing pending parks with one, its wait timeout.
-func waitParked(t *testing.T, clk *parkClock, n int) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for clk.pending() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d parked long polls (clock timers: %d)", n, clk.pending())
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 func newHandler(b Broker) *SessionHandler {
@@ -433,7 +366,7 @@ func TestR24OutOfOrderResponses(t *testing.T) {
 			c := srv.connect(t, nil)
 			c.call(t, 1, &goiv1.Frame{Body: &goiv1.Frame_CreateTopic{CreateTopic: &goiv1.CreateTopic{Topic: "t"}}})
 			c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 10000}}})
-			waitParked(t, clk, 1) // the fetch is waiting
+			clk.WaitTimers(t, 1) // the fetch is waiting
 			c.send(t, &goiv1.Frame{RequestId: 3, Body: &goiv1.Frame_Publish{Publish: &goiv1.Publish{Topic: "t", Messages: []*goiv1.NewMessage{{Payload: []byte("x")}}}}})
 			first, second := c.next(t), c.next(t)
 			if first.GetRequestId() != 3 || first.GetPublishResult() == nil {
@@ -499,7 +432,7 @@ func TestR24InflightLimitStopsReading(t *testing.T) {
 	if f := c.next(t); f.GetPong().GetNonce() != 9 {
 		t.Fatalf("first answer = %v, want the pong (control frames are read while a request waits for a slot)", f)
 	}
-	waitParked(t, clk, 1)
+	clk.WaitTimers(t, 1)
 	clk.Advance(1500 * time.Millisecond)
 	if f := c.next(t); f.GetRequestId() != 1 || f.GetFetchResult() == nil {
 		t.Fatalf("second answer = %v, want the fetch (the list waits for a free slot)", f)
@@ -525,7 +458,7 @@ func TestR24SecondWaitingRequestStopsReading(t *testing.T) {
 	c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
 	c.send(t, &goiv1.Frame{RequestId: 3, Body: &goiv1.Frame_ListTopics{ListTopics: &goiv1.ListTopics{}}})
 	c.send(t, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 9}}})
-	waitParked(t, clk, 1)
+	clk.WaitTimers(t, 1)
 	// The fetch waits until the clock moves, so nothing may be answered
 	// yet; a wrongly read Ping would show up here.
 	select {
@@ -841,7 +774,7 @@ func TestR26ShutdownGoAway(t *testing.T) {
 			srv := startServer(t, tc, h)
 			c := srv.connect(t, nil)
 			c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 20000}}})
-			waitParked(t, clk, 1)
+			clk.WaitTimers(t, 1)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -935,7 +868,7 @@ func TestClientGoAwayAndHalfClose(t *testing.T) {
 			c := srv.connect(t, nil)
 			c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "h", WaitMs: 20000}}})
 			c.send(t, &goiv1.Frame{RequestId: 2, Body: &goiv1.Frame_TopicStats{TopicStats: &goiv1.TopicStats{Topic: "t"}}})
-			waitParked(t, clk, 1)
+			clk.WaitTimers(t, 1)
 			if err := closeWrite(c.rw); err != nil {
 				t.Fatal(err)
 			}
@@ -1033,7 +966,7 @@ func TestReadLoopPanicCancelsLongPoll(t *testing.T) {
 	}
 	c := startClient(clientEnd, w)
 	c.send(t, &goiv1.Frame{RequestId: 1, Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 30000}}})
-	waitParked(t, clk, 1) // the fetch is waiting now
+	clk.WaitTimers(t, 1) // the fetch is waiting now
 	pc.armed.Store(true)
 	begin := time.Now()
 	// The server panics mid-frame, so the rest of this write may fail.

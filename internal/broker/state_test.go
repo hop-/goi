@@ -143,7 +143,7 @@ func TestTopicStateHeldWhileWaiting(t *testing.T) {
 	e := newEnv(t)
 	e.createTopic(t, "t", broker.SettingsUpdate{})
 	ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	if n := broker.TopicStates(e.b); n != 1 {
 		t.Errorf("topic states = %d while a fetch waits, want 1", n)
 	}

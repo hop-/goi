@@ -8,7 +8,7 @@ import (
 
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/store/memory"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 )
 
 // F-026: Ack, Nack, Extend, ReleaseDeliveries and Fetch read the topic
@@ -96,7 +96,7 @@ func TestF026StaleReadNotReused(t *testing.T) {
 	mem := memory.New()
 	t.Cleanup(func() { _ = mem.Close() })
 	st := &afterReadStore{Store: mem}
-	clk := testutil.NewFakeClock(t0)
+	clk := fakeclock.New(t0)
 	b, err := broker.New(st, clk, nil, testOptions())
 	if err != nil {
 		t.Fatal(err)

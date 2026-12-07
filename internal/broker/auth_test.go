@@ -9,7 +9,7 @@ import (
 
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/store/memory"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 )
 
 type authCall struct {
@@ -138,7 +138,7 @@ func authCases() []struct {
 func TestAC10DenyingAuthorizer(t *testing.T) {
 	spy := &spyStore{Store: memory.New()}
 	auth := &fakeAuth{deny: true}
-	b, err := broker.New(spy, testutil.NewFakeClock(t0), auth, testOptions())
+	b, err := broker.New(spy, fakeclock.New(t0), auth, testOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestAC10DenyingAuthorizer(t *testing.T) {
 // action and resource, and the call goes ahead.
 func TestAC10AuthorizerConsultedOnSuccess(t *testing.T) {
 	auth := &fakeAuth{}
-	b, err := broker.New(memory.New(), testutil.NewFakeClock(t0), auth, testOptions())
+	b, err := broker.New(memory.New(), fakeclock.New(t0), auth, testOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestAC10AuthorizerConsultedOnSuccess(t *testing.T) {
 
 // AC-10: a nil authorizer means AllowAll.
 func TestAC10AllowAllDefault(t *testing.T) {
-	b, err := broker.New(memory.New(), testutil.NewFakeClock(t0), nil, testOptions())
+	b, err := broker.New(memory.New(), fakeclock.New(t0), nil, testOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
