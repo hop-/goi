@@ -28,8 +28,18 @@ func TestF007ConnectionDialedAfterCloseIsClosed(t *testing.T) {
 	})
 	go func() { _, _ = b.ListTopics(context.Background()) }()
 	<-started
-	if err := b.Close(); err != nil {
-		t.Fatalf("Close = %v", err)
+	// Close must not wait for the dial; bounded, so a regression to a dial
+	// held under the lock fails here instead of hanging (020 F-011).
+	closed := make(chan error, 1)
+	go func() { closed <- b.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		close(release) // let the dial and Close end
+		t.Fatal("Close waited for the dial")
 	}
 	close(release)
 	var c *client.Client

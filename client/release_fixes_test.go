@@ -71,6 +71,7 @@ func TestF010AbandonedEntryExpires(t *testing.T) {
 // timer and is given back as before; the timer firing later finds nothing.
 func TestF010AnswerBeforeExpiryStopsTimer(t *testing.T) {
 	nack := make(chan *goiv1.Nack, 1)
+	answerNow := make(chan struct{})
 	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
 		req := readRequest(t, conn)
 		if req == nil {
@@ -79,6 +80,7 @@ func TestF010AnswerBeforeExpiryStopsTimer(t *testing.T) {
 		if readUntil(t, conn, func(f *goiv1.Frame) bool { return f.GetCancel() != nil }) == nil {
 			return
 		}
+		<-answerNow // the test has the entry's timer in hand
 		writeFrame(t, conn, &goiv1.Frame{RequestId: req.GetRequestId(), Body: &goiv1.Frame_FetchResult{FetchResult: &goiv1.FetchResult{
 			Deliveries: []*goiv1.Delivery{{Topic: "t", Offset: 3, DeliveryCount: 1}},
 		}}})
@@ -101,8 +103,11 @@ func TestF010AnswerBeforeExpiryStopsTimer(t *testing.T) {
 		}
 	}()
 	if _, err := c.Fetch(ctx2, "t", "g", FetchOptions{Wait: 10 * time.Second}); !errors.Is(err, context.Canceled) {
+		close(answerNow)
 		t.Fatalf("Fetch = %v", err)
 	}
+	expiry := abandonedTimer(t, c)
+	close(answerNow)
 	select {
 	case n := <-nack:
 		if len(n.GetItems()) != 1 || n.GetItems()[0].GetOffset() != 3 {
@@ -116,6 +121,119 @@ func TestF010AnswerBeforeExpiryStopsTimer(t *testing.T) {
 	if n != 0 {
 		t.Errorf("abandoned entries after the answer = %d, want 0", n)
 	}
+	// The timer is 10 s + 30 s from firing, so a false Stop means the
+	// answer stopped it (020 F-013).
+	if expiry.Stop() {
+		t.Error("the entry's expiry timer was still running after the answer")
+	}
+}
+
+// abandonedTimer returns the expiry timer of the client's one abandoned
+// fetch entry.
+func abandonedTimer(t *testing.T, c *Client) *time.Timer {
+	t.Helper()
+	var timers []*time.Timer
+	c.locked(func() {
+		for _, lf := range c.abandoned {
+			timers = append(timers, lf.expiry)
+		}
+	})
+	if len(timers) != 1 {
+		t.Fatalf("abandoned entries = %d, want 1", len(timers))
+	}
+	return timers[0]
+}
+
+// F-010 (020 F-013): a connection that ends stops every abandoned entry's
+// expiry timer and drops the entries.
+func TestF010FailStopsExpiryTimers(t *testing.T) {
+	dropNow := make(chan struct{})
+	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
+		if readRequest(t, conn) == nil {
+			return
+		}
+		<-dropNow // never answers; returning closes the connection
+	})
+	c := dial(t, f.url)
+	ctx, cancel := context.WithCancel(testCtx(t))
+	go func() {
+		defer cancel()
+		if f.nextOnWire() == nil {
+			t.Error("the fetch never reached the server")
+		}
+	}()
+	if _, err := c.Fetch(ctx, "t", "g", FetchOptions{Wait: 10 * time.Second}); !errors.Is(err, context.Canceled) {
+		close(dropNow)
+		t.Fatalf("Fetch = %v", err)
+	}
+	expiry := abandonedTimer(t, c)
+	close(dropNow)
+	select {
+	case <-c.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the connection didn't end after the server dropped it")
+	}
+	if expiry.Stop() { // 10 s + 30 s from firing: false means fail stopped it
+		t.Error("the expiry timer was still running after the connection ended")
+	}
+	c.locked(func() {
+		if len(c.abandoned) != 0 {
+			t.Errorf("abandoned entries after the connection ended = %d, want 0", len(c.abandoned))
+		}
+	})
+}
+
+// F-010 (020 F-013): an entry that expires while Shutdown waits for it
+// releases the half-close itself. The releaseGrace timer is stopped once
+// armed, so only the expiry can end the wait; the expiry is then fired at
+// once (Reset(0)) instead of after the fetch's wait.
+func TestF010ExpiryDuringShutdownReleasesHalfClose(t *testing.T) {
+	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
+		if readRequest(t, conn) == nil {
+			return
+		}
+		drain(conn) // never answers; ends on the half-close
+	})
+	c := dial(t, f.url)
+	ctx, cancel := context.WithCancel(testCtx(t))
+	go func() {
+		defer cancel()
+		if f.nextOnWire() == nil {
+			t.Error("the fetch never reached the server")
+		}
+	}()
+	if _, err := c.Fetch(ctx, "t", "g", FetchOptions{Wait: 10 * time.Second}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Fetch = %v", err)
+	}
+	expiry := abandonedTimer(t, c)
+	sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer scancel()
+	res := make(chan error, 1)
+	go func() { res <- c.Shutdown(sctx) }()
+	waitFor(t, "Shutdown to arm its grace", func() bool {
+		var armed bool
+		c.locked(func() {
+			if c.grace != nil {
+				armed = true
+				c.grace.Stop()
+			}
+		})
+		return armed
+	})
+	c.locked(func() {
+		if c.halfClosed {
+			t.Error("Shutdown half-closed while an abandoned entry was waiting")
+		}
+	})
+	expiry.Reset(0)
+	if err := <-res; err != nil {
+		t.Errorf("Shutdown = %v, want nil: the expiry should release the half-close", err)
+	}
+	c.locked(func() {
+		if c.graceOver {
+			t.Error("the grace ended the wait, not the expiry")
+		}
+	})
 }
 
 // F-021: in abandon's race path (the answer left pending just as the

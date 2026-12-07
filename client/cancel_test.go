@@ -39,6 +39,16 @@ func hourAckWait(t *testing.T, c *Client, topic string) {
 	}
 }
 
+// The scripted-server R-38 tests below (late release, the abandon race,
+// request-0 errors, the Cancel flush) and the release tests in
+// close_test.go and release_fixes_test.go run over TCP only. They are
+// transport-independent: the client's R-38 bookkeeping (abandon, the
+// abandoned map, releaseLocked, the writer's Cancel queue) sits above the
+// stream interface in dial.go, which QUIC, TLS and TCP all implement with
+// the same framing, so a scripted TLS or QUIC peer would exercise the same
+// code. TestR38FetchCancelEndToEnd and TestR38LateReleaseEndToEnd run on
+// every transport against a real server (019 F-014).
+
 // R-38 end to end, over TCP, TLS and QUIC: a Fetch whose ctx ends during a
 // long poll tells the server, so a message published afterwards is not
 // stranded pending until its ack wait: another consumer gets it at once.
@@ -65,6 +75,53 @@ func TestR38FetchCancelEndToEnd(t *testing.T) {
 			ds, err := other.Fetch(testCtx(t), topic, "g", FetchOptions{Wait: 10 * time.Second})
 			if err != nil || len(ds) != 1 {
 				t.Fatalf("other consumer: %+v %v (the message stayed pending)", ds, err)
+			}
+			if err := ds[0].Ack(testCtx(t)); err != nil {
+				t.Errorf("ack: %v", err)
+			}
+		})
+	}
+}
+
+// R-38 end to end, over TCP, TLS and QUIC: a fetch whose caller gives up
+// after the server answered it with a delivery (the late answer) has the
+// delivery given back by the client: another consumer gets it at once,
+// despite an hour's ack wait (019 F-014).
+func TestR38LateReleaseEndToEnd(t *testing.T) {
+	for _, tr := range transports(t) {
+		t.Run(tr.name, func(t *testing.T) {
+			c := dial(t, tr.url, tr.opts...)
+			other := dial(t, tr.url, tr.opts...)
+			topic := "late-" + tr.name // tls and quic share a server
+			hourAckWait(t, c, topic)
+			if _, err := c.Publish(testCtx(t), topic, Message{Payload: []byte("x")}); err != nil {
+				t.Fatal(err)
+			}
+			// Send the fetch as Fetch does, and give up on it only once its
+			// answer has arrived but before the call took it: the server
+			// is done with the request (no Cancel can release it there), so
+			// only the client's give-back can make the delivery available.
+			fetch := &goiv1.Frame{Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: topic, Group: "g", Max: 1}}}
+			var ch chan result
+			c.locked(func() { ch = c.registerLocked(fetch) })
+			c.out <- fetch
+			c.handOffDone()
+			waitFor(t, "the fetch's answer", func() bool {
+				var answered bool
+				c.locked(func() { _, pending := c.pending[fetch.GetRequestId()]; answered = !pending })
+				return answered
+			})
+			c.abandon(fetch.GetRequestId(), fetch, ch)
+
+			ds, err := other.Fetch(testCtx(t), topic, "g", FetchOptions{Wait: 10 * time.Second})
+			if err != nil || len(ds) != 1 {
+				t.Fatalf("other consumer: %+v %v (the delivery wasn't given back)", ds, err)
+			}
+			// The client's give-back is a Nack naming attempt 1, so this is
+			// attempt 2; a server-side release (R-38's Cancel) would have
+			// restored attempt 1 instead.
+			if ds[0].DeliveryCount != 2 {
+				t.Errorf("delivery_count after the give-back = %d, want 2 (the client's Nack)", ds[0].DeliveryCount)
 			}
 			if err := ds[0].Ack(testCtx(t)); err != nil {
 				t.Errorf("ack: %v", err)
