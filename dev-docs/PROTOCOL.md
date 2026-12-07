@@ -124,7 +124,7 @@ Public API, safe for concurrent use; one connection multiplexes every request.
 
 | File | Contents |
 | --- | --- |
-| `dial.go` | `Dial` URL parsing (`quic://`, `tls://`, `tcp://`; `DefaultPort` 4554), options `WithName`, `WithAuthToken`, `WithTLSConfig`, `WithCAFile`, `WithInsecureSkipVerify`; no fallback between transports; TLS verified by default |
+| `dial.go` | `Dial` URL parsing (`quic://`, `tls://`, `tcp://`; `DefaultPort` 4554), options `WithName`, `WithAuthToken`, `WithTLSConfig`, `WithCAFile`, `WithInsecureSkipVerify`, `WithLogger` (`*slog.Logger`, default `slog.Default`); no fallback between transports; TLS verified by default |
 | `client.go` | `Dial`, `Close` (= `Shutdown` with 10 s), `Shutdown(ctx)`, `ServerVersion`, `SessionID`, `MaxMessageBytes`; reader and writer goroutines, request IDs, keepalive, GoAway handling |
 | `requests.go` | `Publish`, `Fetch`, `Ack`/`Nack`/`Extend` (low-level `[]AckItem`), `Peek`, stats, admin; `Delivery.Ack/Nack/DeadLetter/Extend` send their own `DeliveryCount` |
 | `consume.go` | `Consume(ctx, topic, group, handler, ConsumeOptions)`: fetch loop, `Concurrency` handlers, nil → ack, error → nack after `NackDelay`; returns nil when ctx ends |
@@ -140,16 +140,24 @@ Behaviour worth knowing:
 - `Shutdown(ctx)` half-closes the stream (long polls end early, empty), waits for answers, then
   closes; no sleeps. It waits for hand-offs in a `select` with ctx (a stalled writer can't hold
   it), and the connection closes once: only the closing call gets the close error
-  (`closeConnection`). The half-close waits at most `releaseGrace` (500 ms) for abandoned
-  fetches' answers so they can be given back.
+  (`closeConnection`). The half-close waits at most `releaseGrace` (500 ms, timer armed only when
+  a fetch was abandoned) for abandoned fetches' answers so they can be given back; an answer with
+  deliveries also holds it until its call takes it (`receiving`), so abandon's race path gives
+  back first. A close_notify failure the half-close already saw (peer gone) isn't Shutdown's
+  error (`halfCloseErr`).
 - **Cancel (R-38):** when a call's ctx ends after its request was sent, the client queues a
   `Cancel` (never blocking or dropped; flushed before Shutdown's half-close) and forgets the
   request. A FetchResult that still arrives for it is given back with a Nack (delay 0, each
   delivery's count); that path spends an attempt, unlike the server-side release. The give-back is
   accepted while the client is closing, but not after the server's GoAway (the server has stopped
-  reading, R-26).
+  reading, R-26). An answer after Shutdown's half-close can't be sent: it is logged at Warn
+  (`WithLogger`; topic, group, deliveries) and the deliveries wait for their ack wait.
+  Abandoned-fetch entries expire after the fetch's wait plus `abandonedGrace` (30 s; the
+  per-client `lateGrace` field), a lost connection stops their timers, and an expiry during
+  Shutdown releases the half-close.
 - `Client.Done()` closes when the connection ends. `Dial` builds the TLS config first (a bad CA
-  file is `invalid_argument`) and returns one "dial <url>" error when ctx ends in the handshake.
+  file is `invalid_argument`) and returns one "dial <url>" error when ctx ends in the handshake,
+  after waiting for the stream close it started.
 - `Consume` asks for at most `min(free slots, MaxFetchMessages)` per fetch; a server returning
   more is `ErrProtocol`, and the excess is nacked in Nack-sized batches.
 - `Delivery.Ack` on a redelivered message's old attempt returns `ErrNotPending`.

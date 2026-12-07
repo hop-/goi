@@ -87,7 +87,7 @@ func cliStdin(t *testing.T, url, stdin string, args ...string) (string, error) {
 	t.Helper()
 	cfg := config.Default(t.TempDir())
 	cfg.URL = url
-	root := newRootCmd(&cfg)
+	root := newRootCmd(&cfg, defaultSeams())
 	var out, errOut bytes.Buffer
 	root.SetArgs(append([]string{"client"}, args...))
 	root.SetIn(strings.NewReader(stdin))

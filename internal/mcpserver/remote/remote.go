@@ -18,20 +18,36 @@ import (
 
 // Backend implements mcpserver.Backend over a client connection. With a
 // Dialer (NewRedialing) it redials lazily after the connection ends: the
-// next call dials once, and failed dials back off from 100 ms to 5 s
+// next call starts one dial, and failed dials back off from 100 ms to 5 s
 // (calls in between fail unavailable at once). A call that failed is
 // never retried, since a publish may have committed (F-062).
+//
+// The dial runs without the backend's lock (F-007): calls that arrive
+// while it runs share it, and each waits only as long as its own ctx
+// allows; Close cancels the dial's context and doesn't wait for it.
 type Backend struct {
 	dial Dialer
 
 	mu      sync.Mutex
 	c       *client.Client // nil after the connection ended and before a redial
+	dialing *dialCall      // the dial in flight, if any
 	backoff time.Duration  // the last wait after a failed dial
 	next    time.Time      // no dial before this
 	closed  bool
 }
 
-// Dialer opens a new connection to the server.
+// dialCall is a dial in flight, shared by every call that waits for it.
+// c and err are set before done closes.
+type dialCall struct {
+	done   chan struct{}
+	cancel context.CancelFunc // Close cancels the dial
+	c      *client.Client
+	err    error
+}
+
+// Dialer opens a new connection to the server. Its ctx is the backend's
+// own, which Close cancels; it is not any single call's, so the Dialer
+// should bound itself (goi mcp gives it 10 s).
 type Dialer func(ctx context.Context) (*client.Client, error)
 
 // Redial backoff bounds (F-062).
@@ -51,15 +67,23 @@ func New(c *client.Client) *Backend { return &Backend{c: c} }
 // dials; Close closes the current one.
 func NewRedialing(c *client.Client, dial Dialer) *Backend { return &Backend{c: c, dial: dial} }
 
+// errClosed is the error of a call after Close.
+func errClosed() error { return fmt.Errorf("%w: %w", broker.ErrUnavailable, client.ErrClosed) }
+
 // Close closes the current connection of a redialing backend and stops
-// redials. Calls after it fail unavailable. For a backend from New it only
-// stops calls; the caller still closes its connection.
+// redials: a dial in flight is cancelled, without waiting for it, and a
+// connection it still makes is closed. Calls after it fail unavailable.
+// For a backend from New it only stops calls; the caller still closes its
+// connection.
 func (b *Backend) Close() error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.closed = true
 	c := b.c
 	b.c = nil
+	if b.dialing != nil {
+		b.dialing.cancel()
+	}
+	b.mu.Unlock()
 	if c == nil || b.dial == nil {
 		return nil
 	}
@@ -67,41 +91,95 @@ func (b *Backend) Close() error {
 }
 
 // conn returns the connection for a call: the current one while it is
-// alive, else (with a Dialer) a new one, dialed at most once per call and
-// not before the backoff after a failed dial has passed.
+// alive, else (with a Dialer) the result of the dial in flight, starting
+// one if none is and the backoff after a failed dial has passed. It waits
+// for the dial only as long as ctx allows.
 func (b *Backend) conn(ctx context.Context) (*client.Client, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
-		return nil, fmt.Errorf("%w: %w", broker.ErrUnavailable, client.ErrClosed)
+		b.mu.Unlock()
+		return nil, errClosed()
 	}
+	var ended *client.Client
 	if b.c != nil {
 		select {
 		case <-b.c.Done():
 		default:
-			return b.c, nil
+			c := b.c
+			b.mu.Unlock()
+			return c, nil
 		}
 		if b.dial == nil {
-			return b.c, nil // its calls fail with why the connection ended
+			c := b.c
+			b.mu.Unlock()
+			return c, nil // its calls fail with why the connection ended
 		}
+		ended, b.c = b.c, nil
+	}
+	dc, err := b.startDialLocked(ctx)
+	b.mu.Unlock()
+	if ended != nil {
 		// The connection has ended; closing it only releases what is left.
-		_ = b.c.Close()
-		b.c = nil
+		_ = ended.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-dc.done:
+		return dc.c, dc.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("reconnecting to the goi server: %w", ctx.Err())
+	}
+}
+
+// startDialLocked returns the dial in flight, or starts one. b.mu must be
+// held.
+func (b *Backend) startDialLocked(ctx context.Context) (*dialCall, error) {
+	if b.dialing != nil {
+		return b.dialing, nil
 	}
 	if b.dial == nil {
-		return nil, fmt.Errorf("%w: %w", broker.ErrUnavailable, client.ErrClosed)
+		return nil, errClosed()
 	}
 	if wait := time.Until(b.next); wait > 0 {
 		return nil, fmt.Errorf("%w: the connection to the goi server was lost; reconnecting, next attempt in %s", broker.ErrUnavailable, wait.Round(time.Millisecond))
 	}
+	// The dial outlives the call that started it, whose ctx may end
+	// first; it keeps that ctx's values and ends when the Dialer returns.
+	dctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	dc := &dialCall{done: make(chan struct{}), cancel: cancel}
+	b.dialing = dc
+	go b.runDial(dctx, dc)
+	return dc, nil
+}
+
+// runDial runs dc's dial and records its result: the new connection, or
+// the backoff after a failure. After Close the waiters fail unavailable
+// (closed), and a connection the dial still made is closed.
+func (b *Backend) runDial(ctx context.Context, dc *dialCall) {
 	c, err := b.dial(ctx)
-	if err != nil {
+	dc.cancel()
+	var orphan *client.Client
+	b.mu.Lock()
+	b.dialing = nil
+	switch {
+	case b.closed: // whatever the Dialer returned, e.g. Close's cancel
+		orphan = c
+		dc.err = errClosed()
+	case err != nil:
 		b.backoff = min(max(2*b.backoff, minRedialBackoff), maxRedialBackoff)
 		b.next = time.Now().Add(b.backoff)
-		return nil, wrap(fmt.Errorf("reconnecting to the goi server: %w", err))
+		dc.err = wrap(fmt.Errorf("reconnecting to the goi server: %w", err))
+	default:
+		b.c, b.backoff, b.next = c, 0, time.Time{}
+		dc.c = c
 	}
-	b.c, b.backoff, b.next = c, 0, time.Time{}
-	return c, nil
+	b.mu.Unlock()
+	close(dc.done)
+	if orphan != nil {
+		_ = orphan.Close() // nobody can use it; there is no caller to report to
+	}
 }
 
 // wrap returns a client error as the tools expect it. A server error

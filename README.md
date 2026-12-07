@@ -1,5 +1,14 @@
 # goi
 
+[![test](https://github.com/hop-/goi/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/hop-/goi/actions/workflows/test.yml)
+[![docker](https://github.com/hop-/goi/actions/workflows/docker.yml/badge.svg)](https://github.com/hop-/goi/actions/workflows/docker.yml)
+[![Docker Image Version](https://img.shields.io/docker/v/hovhannespalyan/goi?sort=semver&label=docker%20image)](https://hub.docker.com/r/hovhannespalyan/goi)
+[![Docker Pulls](https://img.shields.io/docker/pulls/hovhannespalyan/goi)](https://hub.docker.com/r/hovhannespalyan/goi)
+[![Latest tag](https://img.shields.io/github/v/tag/hop-/goi?sort=semver&label=release)](https://github.com/hop-/goi/tags)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hop-/goi.svg)](https://pkg.go.dev/github.com/hop-/goi/client)
+[![Go version](https://img.shields.io/github/go-mod/go-version/hop-/goi)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 goi is a lightweight message queue in a single Go binary. Producers publish
 messages to **topics**; consumers fetch them through **consumer groups** and
 acknowledge each one. Programs talk to goi over QUIC or TCP (optionally TLS)
@@ -20,14 +29,18 @@ Messages are stored in SQLite (pure Go, no cgo) in a data directory.
 go install github.com/hop-/goi@latest        # needs Go 1.27 or later
 ```
 
-Release images are published to Docker Hub as `hovhannespalyan/goi` from the
-first release tag on (see `DOCKERHUB.md`). Until then, or for a local change,
-build the image from this repository:
+Release images are on Docker Hub as `hovhannespalyan/goi` (`latest`, `X.Y`
+and `X.Y.Z` tags for `linux/amd64` and `linux/arm64`; see `DOCKERHUB.md`):
+
+```sh
+docker run -d --name goi -p 4554:4554/tcp -p 4554:4554/udp -p 4555:4555 -v goi-data:/data hovhannespalyan/goi
+docker run --rm hovhannespalyan/goi version --json
+```
+
+For a local change, build the image from this repository:
 
 ```sh
 docker build --build-arg VERSION=v0.0.0-local -t goi .
-docker run -d --name goi -p 4554:4554/tcp -p 4554:4554/udp -p 4555:4555 -v goi-data:/data goi
-docker run --rm goi version --json
 ```
 
 The image is distroless, runs as UID 65532, listens on `0.0.0.0` with its
@@ -106,7 +119,10 @@ err = c.Consume(ctx, "orders", "billing", func(ctx context.Context, d client.Del
 
 `Fetch`, `Delivery.Ack/Nack/Extend/DeadLetter` and the admin calls
 (`CreateTopic`, `TopicStats`, `ResetGroup`, `ReplayDLQ`, …) are there for
-finer control. Errors match sentinels with `errors.Is` (`client.ErrNotFound`,
+finer control. `client.WithLogger` sets the client's `slog` logger (default
+`slog.Default()`); it logs a Warn when a fetch whose caller gave up is
+answered after `Close` half-closed the connection, as its deliveries then
+wait for their ack wait. Errors match sentinels with `errors.Is` (`client.ErrNotFound`,
 `client.ErrNotPending`, `client.ErrUnavailable`, …). Runnable programs are in
 [`examples/`](examples/README.md).
 

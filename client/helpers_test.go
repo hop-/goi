@@ -104,6 +104,41 @@ func testCtx(t *testing.T) context.Context {
 type fakeServer struct {
 	url  string
 	done chan struct{}
+	seen chan *goiv1.Frame // frames the script read with readFrame or readRequest; see onWire
+}
+
+// fakeConn is the connection a fake server's script gets: readFrame
+// reports each frame it reads, other than a keepalive Ping, on seen.
+type fakeConn struct {
+	net.Conn
+	seen chan<- *goiv1.Frame
+}
+
+// onWire waits until the fake server's script has read the next frame
+// (a Ping aside) and returns it: the hook that tells a test its request
+// is on the wire, instead of sleeping. Frames read by drain or
+// wire.ReadFrame aren't reported; beyond 64 unclaimed frames, later ones
+// are dropped.
+// It calls t.Fatal, so call it only from the test's goroutine; other
+// goroutines use nextOnWire.
+func (f *fakeServer) onWire(t *testing.T) *goiv1.Frame {
+	t.Helper()
+	fr := f.nextOnWire()
+	if fr == nil {
+		t.Fatal("the fake server read no frame within 10s")
+	}
+	return fr
+}
+
+// nextOnWire is onWire without the test: nil when no frame was read
+// within 10 s. Safe on any goroutine.
+func (f *fakeServer) nextOnWire() *goiv1.Frame {
+	select {
+	case fr := <-f.seen:
+		return fr
+	case <-time.After(10 * time.Second):
+		return nil
+	}
 }
 
 const fakeMaxFrame = 8 << 20
@@ -114,7 +149,7 @@ func startFake(t *testing.T, welcome *goiv1.Welcome, script func(t *testing.T, c
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeServer{url: "tcp://" + ln.Addr().String(), done: make(chan struct{})}
+	f := &fakeServer{url: "tcp://" + ln.Addr().String(), done: make(chan struct{}), seen: make(chan *goiv1.Frame, 64)}
 	go func() {
 		defer close(f.done)
 		defer ln.Close()
@@ -128,7 +163,7 @@ func startFake(t *testing.T, welcome *goiv1.Welcome, script func(t *testing.T, c
 			t.Errorf("server handshake: %v", err)
 			return
 		}
-		script(t, conn)
+		script(t, &fakeConn{Conn: conn, seen: f.seen})
 	}()
 	t.Cleanup(func() {
 		_ = ln.Close()
@@ -152,6 +187,12 @@ func readFrame(t *testing.T, conn net.Conn) *goiv1.Frame {
 	if err != nil {
 		t.Errorf("fake server read: %v", err)
 		return nil
+	}
+	if fc, ok := conn.(*fakeConn); ok && f.GetPing() == nil {
+		select {
+		case fc.seen <- f:
+		default: // nobody is collecting them
+		}
 	}
 	return f
 }

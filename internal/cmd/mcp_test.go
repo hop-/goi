@@ -28,7 +28,7 @@ func mcpBridge(t *testing.T, url, stdin string, wait []int, args ...string) (str
 	t.Helper()
 	cfg := config.Default(t.TempDir())
 	cfg.URL = url
-	root := newRootCmd(&cfg)
+	root := newRootCmd(&cfg, defaultSeams())
 	var out, errOut lockedBuf
 	pr, pw := io.Pipe()
 	root.SetArgs(append([]string{"mcp"}, args...))

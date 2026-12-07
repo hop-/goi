@@ -111,12 +111,14 @@ func TestDropFirstAndAppendRounds(t *testing.T) {
 // is kept (the copy starts only past half), whatever the capacity is.
 func TestDropFirstKeepsArrayAtExactlyHalf(t *testing.T) {
 	_, tp := newTopic(t, 10)
-	backing := tp.messages[:cap(tp.messages)]
+	// A backing array of exactly the messages, so the test doesn't depend
+	// on how append grew it (019 F-038).
+	exact := make([]broker.Message, len(tp.messages))
+	copy(exact, tp.messages)
+	tp.messages = exact
+	backing := exact
 	total := len(backing)
 	half := total / 2
-	if half > len(tp.messages) {
-		t.Skipf("capacity %d leaves fewer than %d messages to drop", total, half)
-	}
 	tp.dropFirst(half)
 	if tp.dead != half {
 		t.Errorf("dead = %d after dropping exactly half (%d of %d), want %d (no reallocation)", tp.dead, half, total, half)

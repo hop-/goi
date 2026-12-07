@@ -341,7 +341,7 @@ func TestOutOfOrderResponses(t *testing.T) {
 				t.Errorf("TopicStats(%s) = %+v, %v", topic, st, err)
 			}
 		})
-		time.Sleep(50 * time.Millisecond) // send "first" before "second"
+		f.onWire(t) // send "first" before "second"
 	}
 	wg.Wait()
 }
@@ -350,9 +350,11 @@ func TestOutOfOrderResponses(t *testing.T) {
 // own keepalive Ping when quiet, soon enough that a server with this
 // IDLE_TIMEOUT never sees the connection idle. The writer checks every
 // IDLE_TIMEOUT/3, so after its last frame (the Pong) the first Ping comes
-// within 2/3 of IDLE_TIMEOUT; the test allows the whole IDLE_TIMEOUT.
+// within 2/3 of IDLE_TIMEOUT; the test allows the whole IDLE_TIMEOUT. The
+// keepalive interval is real time by nature, so the bound stays, with
+// IDLE_TIMEOUT at 1.5 s: half a second of slack (AC-5's 1 s floor).
 func TestPingPong(t *testing.T) {
-	const idle = 900 * time.Millisecond
+	const idle = 1500 * time.Millisecond
 	gap := make(chan time.Duration, 1)
 	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: idle.Milliseconds()}, func(t *testing.T, conn net.Conn) {
 		writeFrame(t, conn, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 77}}})
@@ -807,21 +809,16 @@ func TestCloseDuringLongPoll(t *testing.T) {
 	}
 }
 
-// waitPending waits until the client has n requests outstanding.
+// waitPending waits until the client has n requests outstanding, all
+// handed to the writer. Against a real server that is all a test can see;
+// a fake server's onWire tells when a request was read.
 func waitPending(t *testing.T, c *Client, n int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		c.mu.Lock()
-		got := len(c.pending)
-		c.mu.Unlock()
-		if got >= n {
-			time.Sleep(50 * time.Millisecond) // let the frame reach the server
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("never had %d requests outstanding", n)
+	waitFor(t, fmt.Sprintf("%d requests outstanding", n), func() bool {
+		var ok bool
+		c.locked(func() { ok = len(c.pending) >= n && c.sending == 0 })
+		return ok
+	})
 }
 
 // AC-15: Shutdown waits for outstanding answers only until its ctx ends,
@@ -845,17 +842,21 @@ func TestShutdownBoundedByContext(t *testing.T) {
 		_, err := c.ListTopics(context.Background())
 		errc <- err
 	}()
-	waitPending(t, c, 1)
+	f.onWire(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	second := make(chan error, 1)
+	first := make(chan error, 1)
 	begin := time.Now()
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		second <- c.Shutdown(context.Background())
-	}()
-	if err := c.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	go func() { first <- c.Shutdown(ctx) }()
+	waitFor(t, "the first Shutdown to start", func() bool {
+		var closing bool
+		c.locked(func() { closing = c.closing })
+		return closing
+	})
+	second := make(chan error, 1)
+	go func() { second <- c.Shutdown(context.Background()) }()
+	if err := <-first; !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Shutdown = %v, want DeadlineExceeded", err)
 	}
 	if d := time.Since(begin); d > 2*time.Second {
@@ -948,7 +949,7 @@ func TestGoAwayScripted(t *testing.T) {
 	c := dial(t, f.url)
 	errc := make(chan error, 1)
 	go func() { errc <- c.PurgeTopic(context.Background(), "t") }()
-	waitPending(t, c, 1)
+	f.onWire(t)
 	deadline := time.Now().Add(5 * time.Second)
 	var err error
 	for time.Now().Before(deadline) {
@@ -1058,7 +1059,7 @@ func TestWriteFailure(t *testing.T) {
 	var closed atomic.Bool
 	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
 		closed.Store(true)
-		_ = conn.(*net.TCPConn).SetLinger(0)
+		_ = conn.(*fakeConn).Conn.(*net.TCPConn).SetLinger(0)
 	})
 	c := dial(t, f.url)
 	<-f.done

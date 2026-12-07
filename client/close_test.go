@@ -16,16 +16,27 @@ import (
 	"github.com/hop-/goi/internal/server"
 )
 
-// waitFor polls cond every 5 ms for up to 10 s.
+// waitFor polls cond every 5 ms for up to 10 s, and fails the test if it
+// never holds. It calls t.Fatalf, so call it only from the test's
+// goroutine; other goroutines use eventually.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
+	if !eventually(cond) {
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// eventually polls cond every 5 ms for up to 10 s and reports whether it
+// came to hold. Safe on any goroutine.
+func eventually(cond func() bool) bool {
 	deadline := time.Now().Add(10 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
+			return false
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	return true
 }
 
 // locked runs f under c.mu.
@@ -34,6 +45,23 @@ func (c *Client) locked(f func()) {
 	defer c.mu.Unlock()
 	f()
 }
+
+// stallStream is a client stream over net.Pipe whose peer never reads, so
+// the writer's first Write blocks until the stream is closed. writing is
+// closed when that Write starts: the test then knows the writer is stuck,
+// with no sleep (019 F-023).
+type stallStream struct {
+	net.Conn
+	once    sync.Once
+	writing chan struct{}
+}
+
+func (s *stallStream) Write(p []byte) (int, error) {
+	s.once.Do(func() { close(s.writing) })
+	return s.Conn.Write(p)
+}
+
+func (s *stallStream) CloseWrite() error { return nil }
 
 // F-038 (AC-4): Shutdown is bounded by its ctx even when the server stops
 // reading and the writer is stuck in a write: with the stuck request
@@ -48,33 +76,34 @@ func TestShutdownStalledWriterHonoursCtx(t *testing.T) {
 		{"hand-off", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			release := make(chan struct{})
-			f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000, MaxFrameBytes: 64 << 20, MaxMessageBytes: 64 << 20}, func(t *testing.T, conn net.Conn) {
-				<-release // never reads: the client's writes stall once the buffers fill
-			})
-			defer close(release)
-			c := dial(t, f.url)
-			payload := make([]byte, 32<<20) // far beyond loopback socket buffers
+			cs, ss := net.Pipe()
+			defer ss.Close() // never read
+			st := &stallStream{Conn: cs, writing: make(chan struct{})}
+			c := newClient(st, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
 			var wg sync.WaitGroup
 			defer wg.Wait()
 			for range tc.requests {
 				wg.Go(func() {
-					_, _ = c.Publish(context.Background(), "t", Message{Payload: payload})
+					_, _ = c.Publish(context.Background(), "t", Message{Payload: []byte("x")})
 				})
+			}
+			select {
+			case <-st.writing:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the writer never started a write")
 			}
 			waitFor(t, "the requests to register", func() bool {
 				n := 0
 				c.locked(func() { n = len(c.pending) })
 				return n == tc.requests
 			})
-			if tc.requests == 1 {
-				waitFor(t, "the hand-off to the writer", func() bool {
+			if tc.requests == 2 {
+				waitFor(t, "the second request to wait for its hand-off", func() bool {
 					n := -1
 					c.locked(func() { n = c.sending })
-					return n == 0
+					return n == 1
 				})
 			}
-			time.Sleep(100 * time.Millisecond) // let the writer block in Write
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 			defer cancel()
 			start := time.Now()
@@ -96,7 +125,10 @@ func TestShutdownStalledWriterHonoursCtx(t *testing.T) {
 
 // F-040 (AC-4): after the server went away (GoAway, then close) over TLS,
 // QUIC and TCP, Close returns nil: the reader's close of a dead
-// connection is not Close's error.
+// connection is not Close's error. A smoke test over real transports: the
+// ownership of the close error depends on timing here, so the regression
+// guard is the deterministic TestF040CloseErrorOwnershipAndOrder
+// (019 F-023).
 func TestCloseAfterServerLeftIsNil(t *testing.T) {
 	for _, tr := range []struct {
 		name string
@@ -170,12 +202,14 @@ func TestGoAwayLastAbandonClosesConnection(t *testing.T) {
 	c := dial(t, f.url)
 	ctx, cancel := context.WithCancel(testCtx(t))
 	go func() {
-		waitFor(t, "the GoAway", func() bool {
+		defer cancel()
+		if !eventually(func() bool {
 			var g bool
 			c.locked(func() { g = c.goAway != nil })
 			return g
-		})
-		cancel()
+		}) {
+			t.Error("timed out waiting for the GoAway")
+		}
 	}()
 	if _, err := c.Fetch(ctx, "t", "g", FetchOptions{Wait: 20 * time.Second}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Fetch = %v", err)
@@ -404,12 +438,14 @@ func TestR38LateReleaseWhileClosing(t *testing.T) {
 		t.Fatalf("Fetch = %v", err)
 	}
 	go func() {
-		waitFor(t, "Shutdown to start", func() bool {
+		defer close(closing)
+		if !eventually(func() bool {
 			var closingNow bool
 			c.locked(func() { closingNow = c.closing })
 			return closingNow
-		})
-		close(closing)
+		}) {
+			t.Error("timed out waiting for Shutdown to start")
+		}
 	}()
 	if err := c.Shutdown(testCtx(t)); err != nil {
 		t.Errorf("Shutdown = %v", err)
@@ -424,13 +460,48 @@ func TestR38LateReleaseWhileClosing(t *testing.T) {
 	}
 }
 
-// F-006: new calls still fail with ErrClosed while a late release is
-// accepted during Shutdown.
+// F-006: new calls fail with ErrClosed while a Shutdown is held by an
+// outstanding call (019 F-023), and after it returned, while the
+// outstanding call still gets its answer.
 func TestR38ClosingRefusesOtherCalls(t *testing.T) {
-	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) { drain(conn) })
+	answer := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(answer) }) }
+	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
+		req := readRequest(t, conn)
+		if req == nil {
+			return
+		}
+		<-answer
+		writeFrame(t, conn, emptyAnswer(req))
+		drain(conn)
+	})
+	t.Cleanup(release) // runs before startFake's wait, so a failed step can't hang the script
 	c := dial(t, f.url)
-	if err := c.Close(); err != nil {
-		t.Fatal(err)
+	held := make(chan error, 1)
+	go func() { held <- c.PurgeTopic(context.Background(), "t") }()
+	f.onWire(t)
+	shut := make(chan error, 1)
+	go func() { shut <- c.Shutdown(testCtx(t)) }()
+	waitFor(t, "Shutdown to start", func() bool {
+		var closing bool
+		c.locked(func() { closing = c.closing })
+		return closing
+	})
+	if _, err := c.ListTopics(testCtx(t)); !errors.Is(err, ErrClosed) {
+		t.Errorf("call during a held Shutdown = %v, want ErrClosed", err)
+	}
+	select {
+	case err := <-shut:
+		t.Fatalf("Shutdown returned (%v) with a call outstanding", err)
+	default:
+	}
+	release()
+	if err := <-held; err != nil {
+		t.Errorf("outstanding call = %v, want its answer", err)
+	}
+	if err := <-shut; err != nil {
+		t.Errorf("Shutdown = %v", err)
 	}
 	if _, err := c.ListTopics(testCtx(t)); !errors.Is(err, ErrClosed) {
 		t.Errorf("call after Close = %v, want ErrClosed", err)
@@ -490,7 +561,7 @@ func (s *closeErrStream) Close() error {
 func TestF040CloseErrorOwnershipAndOrder(t *testing.T) {
 	cs, ss := net.Pipe()
 	s := &closeErrStream{Conn: cs}
-	c := newClient(s, &goiv1.Welcome{IdleTimeoutMs: 60000})
+	c := newClient(s, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
 	failedFirst := make(chan bool, 1)
 	s.onClose = func() {
 		var failed bool
@@ -530,7 +601,7 @@ func TestF040OwnCloseErrorReported(t *testing.T) {
 	cs, ss := net.Pipe()
 	defer ss.Close()
 	go drain(ss)
-	c := newClient(&closeErrStream{Conn: cs}, &goiv1.Welcome{IdleTimeoutMs: 60000})
+	c := newClient(&closeErrStream{Conn: cs}, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
 	if err := c.Close(); err == nil || !strings.Contains(err.Error(), "close_notify failed") {
 		t.Errorf("Close = %v, want its own close error", err)
 	}

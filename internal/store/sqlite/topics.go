@@ -157,6 +157,7 @@ func (s *Store) DeleteTopic(ctx context.Context, name string) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM topics WHERE id = ?`, t.id); err != nil {
 			return dbErr("deleting topic "+name, err)
 		}
+		s.forgetCap(t.id) // ids are reused; capBound checks created_at as well
 		return nil
 	})
 }

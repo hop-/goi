@@ -23,7 +23,10 @@ with "data directory is in use by another goi process" while a server runs
 on it; then inspect the running server with "goi client" instead. They
 never create a database: a directory without goi.db is an error.`
 
-func newUtilsCmd(cfg *config.Config) *cobra.Command {
+// openFunc opens a SQLite store: sqlite.Open, or a test's wrapper of it.
+type openFunc = func(ctx context.Context, dir string, opts sqlite.Options) (*sqlite.Store, error)
+
+func newUtilsCmd(cfg *config.Config, open openFunc) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "utils",
 		Short: "Inspect or check a data directory offline (server stopped)",
@@ -35,11 +38,11 @@ func newUtilsCmd(cfg *config.Config) *cobra.Command {
 		RunE: showHelp,
 	}
 	config.RegisterFlagsFor(c.PersistentFlags(), cfg, "ROOT_DIR")
-	c.AddCommand(newUtilsStatsCmd(cfg), newUtilsVerifyCmd(cfg))
+	c.AddCommand(newUtilsStatsCmd(cfg, open), newUtilsVerifyCmd(cfg, open))
 	return c
 }
 
-func newUtilsStatsCmd(cfg *config.Config) *cobra.Command {
+func newUtilsStatsCmd(cfg *config.Config, open openFunc) *cobra.Command {
 	var format string
 	c := &cobra.Command{
 		Use:   "stats",
@@ -58,14 +61,14 @@ holds the data directory, use those instead.`,
 				return err
 			}
 			cmd.SilenceUsage = true
-			return utilsStats(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.RootDir, format)
+			return utilsStats(cmd.Context(), open, cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.RootDir, format)
 		},
 	}
 	addFormatFlag(c, &format)
 	return c
 }
 
-func newUtilsVerifyCmd(cfg *config.Config) *cobra.Command {
+func newUtilsVerifyCmd(cfg *config.Config, open openFunc) *cobra.Command {
 	var format string
 	c := &cobra.Command{
 		Use:   "verify",
@@ -88,7 +91,7 @@ the server would upgrade, is reported as needing an upgrade (exit 1).`,
 				return err
 			}
 			cmd.SilenceUsage = true
-			return utilsVerify(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.RootDir, format)
+			return utilsVerify(cmd.Context(), open, cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.RootDir, format)
 		},
 	}
 	addFormatFlag(c, &format)
@@ -99,15 +102,10 @@ the server would upgrade, is reported as needing an upgrade (exit 1).`,
 // it, never upgrading it (a previous-format file fails with
 // sqlite.ErrNeedsUpgrade and the format check only reads it), with notices
 // on stderr, and with the lock hint on ErrDataDirInUse. No offline utils
-// command changes the file's format.
-// openSQLite is sqlite.Open; tests swap it to see the options the utils
-// commands open with (goi has one storage format, so no file can show
-// whether NoUpgrade was set).
-var openSQLite = sqlite.Open
-
-func openOffline(ctx context.Context, stderr io.Writer, dir string) (*sqlite.Store, error) {
+// command changes the file's format. open is sqlite.Open outside tests.
+func openOffline(ctx context.Context, open openFunc, stderr io.Writer, dir string) (*sqlite.Store, error) {
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	s, err := openSQLite(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: true})
+	s, err := open(ctx, dir, sqlite.Options{Logger: log, NoCreate: true, NoUpgrade: true})
 	if errors.Is(err, sqlite.ErrDataDirInUse) {
 		return nil, fmt.Errorf(`%w (hint: a goi server is running on this data directory; inspect it with "goi client topics stats TOPIC", see "goi client --help")`, err)
 	}
@@ -150,8 +148,8 @@ type utilsStatsJSON struct {
 }
 
 // utilsStats prints the figures of every topic and group in dir.
-func utilsStats(ctx context.Context, stdout, stderr io.Writer, dir, format string) (err error) {
-	s, err := openOffline(ctx, stderr, dir)
+func utilsStats(ctx context.Context, open openFunc, stdout, stderr io.Writer, dir, format string) (err error) {
+	s, err := openOffline(ctx, open, stderr, dir)
 	if err != nil {
 		return fmt.Errorf("stats: %w", err)
 	}
@@ -242,9 +240,9 @@ var errVerifyProblems = errors.New("verify found problems")
 // utilsVerify checks dir and prints the report; problems make it return
 // errVerifyProblems. A file that fails the format check (R-29) is a
 // problem, not an error.
-func utilsVerify(ctx context.Context, stdout, stderr io.Writer, dir, format string) (err error) {
+func utilsVerify(ctx context.Context, open openFunc, stdout, stderr io.Writer, dir, format string) (err error) {
 	var rep sqlite.VerifyReport
-	s, err := openOffline(ctx, stderr, dir)
+	s, err := openOffline(ctx, open, stderr, dir)
 	switch {
 	case errors.Is(err, sqlite.ErrIncompatibleStore), errors.Is(err, sqlite.ErrNeedsUpgrade):
 		// The format is what failed: unknown (0).

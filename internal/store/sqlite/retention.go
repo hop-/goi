@@ -49,41 +49,107 @@ func moveCursors(ctx context.Context, tx *sql.Tx, t topicRow) error {
 	return nil
 }
 
+// capBound is what retention last learned about a topic's message count:
+// at next offset nextOffset, it held at most count messages. Messages are
+// only added at the next offset and otherwise only removed, so the topic
+// now holds at most count + (its next offset - nextOffset) (F-027).
+//
+// keepCap runs after ApplyRetention's transaction commits, while
+// DeleteTopic calls forgetCap inside its own. That is safe because the
+// broker serializes both per topic under the topic's lock, so a delete
+// never lands between a pass's commit and its keepCap; and a topic
+// recreated under the same id is told apart by createdAt. A caller of the
+// Store without that lock would have to forget after commit instead.
+type capBound struct {
+	createdAt  int64 // with the id, tells a recreated topic apart
+	nextOffset int64
+	count      int64
+}
+
+// capFor returns the count bound kept for t, if any.
+func (s *Store) capFor(t topicRow) (capBound, bool) {
+	s.capMu.Lock()
+	defer s.capMu.Unlock()
+	b, ok := s.caps[t.id]
+	if !ok || b.createdAt != toMS(t.info.CreatedAt) || b.nextOffset > t.nextOffset {
+		return capBound{}, false
+	}
+	return b, true
+}
+
+// keepCap records t's count bound; call it once the transaction that
+// learned it has committed.
+func (s *Store) keepCap(id int64, b capBound) {
+	s.capMu.Lock()
+	defer s.capMu.Unlock()
+	s.caps[id] = b
+}
+
+// forgetCap drops the count bound of a deleted topic.
+func (s *Store) forgetCap(id int64) {
+	s.capMu.Lock()
+	defer s.capMu.Unlock()
+	delete(s.caps, id)
+}
+
 // capMessages deletes t's oldest messages beyond its newest maxMessages.
 // Every stored offset is unique and in [earliest, nextOffset), so t holds
-// at most nextOffset - earliest messages: a topic within its cap by that
+// at most nextOffset - earliest messages; with interior gaps (offsets
+// removed out of order) that overstates it, so the count bound kept from
+// the last pass (capBound) applies too. A topic within its cap by either
 // bound costs one primary-key lookup, and only a topic that may be over it
-// runs the query that finds the cut.
-func capMessages(ctx context.Context, tx *sql.Tx, t topicRow, maxMessages int64) (deleted, dropped int64, err error) {
+// runs the query that finds the cut. That pass returns the bound to keep
+// (ok false: none learned).
+func (s *Store) capMessages(ctx context.Context, tx *sql.Tx, t topicRow, maxMessages int64) (deleted, dropped int64, keep capBound, ok bool, err error) {
 	first, err := earliest(ctx, tx, t)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, capBound{}, false, err
 	}
 	if t.nextOffset-first <= maxMessages {
-		return 0, 0, nil
+		return 0, 0, capBound{}, false, nil
 	}
+	if b, ok := s.capFor(t); ok && b.count+t.nextOffset-b.nextOffset <= maxMessages {
+		return 0, 0, capBound{}, false, nil
+	}
+	keep = capBound{createdAt: toMS(t.info.CreatedAt), nextOffset: t.nextOffset}
 	// The newest message beyond the cap; it and everything older go.
+	s.capScans.Add(1)
 	var cut int64
 	err = tx.QueryRowContext(ctx,
 		`SELECT "offset" FROM messages WHERE topic_id = ? ORDER BY "offset" DESC LIMIT 1 OFFSET ?`, t.id, maxMessages).Scan(&cut)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return 0, 0, nil
+		// Within the cap after all, by gaps: count it (at most
+		// maxMessages rows), so later passes skip the query until enough
+		// is published.
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE topic_id = ?`, t.id).Scan(&keep.count); err != nil {
+			return 0, 0, capBound{}, false, dbErr("applying retention to "+t.info.Name, err)
+		}
+		return 0, 0, keep, true, nil
 	case err != nil:
-		return 0, 0, dbErr("applying retention to "+t.info.Name, err)
+		return 0, 0, capBound{}, false, dbErr("applying retention to "+t.info.Name, err)
 	}
-	return dropMessages(ctx, tx, t, `"offset" <= ?`, cut)
+	deleted, dropped, err = dropMessages(ctx, tx, t, `"offset" <= ?`, cut)
+	if err != nil {
+		return 0, 0, capBound{}, false, err
+	}
+	keep.count = maxMessages // the newest maxMessages are left
+	return deleted, dropped, keep, true, nil
 }
 
 // ApplyRetention implements broker.Store: the age limit, then the count
 // cap, then the cursor moves, in one transaction.
 func (s *Store) ApplyRetention(ctx context.Context, topic string, olderThan time.Time, maxMessages int64) (broker.RetentionResult, error) {
 	var r broker.RetentionResult
+	var id int64
+	var keep capBound
+	var kept bool
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		t, err := getTopic(ctx, tx, topic)
 		if err != nil {
 			return err
 		}
+		id = t.id
 		if !olderThan.IsZero() {
 			d, p, err := dropMessages(ctx, tx, t, `published_at < ?`, toMS(olderThan))
 			if err != nil {
@@ -93,10 +159,11 @@ func (s *Store) ApplyRetention(ctx context.Context, topic string, olderThan time
 			r.DroppedPending += p
 		}
 		if maxMessages > 0 {
-			d, p, err := capMessages(ctx, tx, t, maxMessages)
+			d, p, b, ok, err := s.capMessages(ctx, tx, t, maxMessages)
 			if err != nil {
 				return err
 			}
+			keep, kept = b, ok
 			r.DeletedMessages += d
 			r.DroppedPending += p
 		}
@@ -107,6 +174,9 @@ func (s *Store) ApplyRetention(ctx context.Context, topic string, olderThan time
 	})
 	if err != nil {
 		return broker.RetentionResult{}, err
+	}
+	if kept {
+		s.keepCap(id, keep)
 	}
 	return r, nil
 }

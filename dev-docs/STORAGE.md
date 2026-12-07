@@ -14,9 +14,9 @@ One file, `<ROOT_DIR>/goi.db` (`FileName`), on the pure-Go driver `modernc.org/s
 | --- | --- |
 | `sqlite.go` | `Open(ctx, dir, Options)`, `Store`, `Close`; DSNs, pools, pragmas |
 | `schema.go` | `schema`: the format-1 DDL |
-| `format.go` | `FormatVersion`, `ApplicationID`, `ErrIncompatibleStore`, `ErrNoDatabase`, `migrations`, `checkFormat` |
+| `format.go` | `FormatVersion`, `ApplicationID`, `ErrIncompatibleStore`, `ErrNoDatabase`, `ErrNeedsUpgrade`, `Format`/`Migration`, `buildFormat`, `checkFormat` |
 | `lock.go`, `lock_flock.go`, `lock_other.go` | `LockFileName` (`goi.lock`), `ErrDataDirInUse`, `dirLock` (flock on linux/darwin/BSD; a WARN no-op elsewhere) |
-| `topics.go`, `messages.go`, `groups.go`, `retention.go` | The `broker.Store` methods |
+| `topics.go`, `messages.go`, `groups.go`, `retention.go` | The `broker.Store` methods; `retention.go` also keeps the per-topic count bound (`capBound`) |
 | `verify.go` | `Store.Verify` → `VerifyReport` (backs `goi utils verify`) |
 | `compatgen/main.go` | Compatibility fixture generator |
 | `testdata/compat/` | Released-format fixtures (`v0.1.0/`, the first) and their README |
@@ -63,8 +63,17 @@ a foreign file must stay untouched), in one write transaction:
 | One behind, with a registered migration | Migration runs in the transaction, `user_version` set last (or `ErrNeedsUpgrade`, file unchanged, with `NoUpgrade`) |
 | Newer, too old, other `application_id`, not SQLite | `ErrIncompatibleStore` with a message naming the versions |
 
-`migrations` is empty (format 1 is the first). Tests raise `currentFormat` to exercise the
-migration path (`TestFormatMigration`).
+`buildFormat` (`Format{Version: FormatVersion, Migrations}`) has no migrations yet (format 1 is
+the first). The package's tests swap it to exercise the migration path (`TestFormatMigration`);
+other packages' tests pass `Options.Format` instead, as `goi utils verify`'s needs-upgrade test
+does through the cmd `openSQLite` seam (`TestUtilsVerifyNeedsUpgrade`).
+
+**Count-cap bound (`retention.go`):** the store remembers per topic, in memory, the message count
+a retention pass learned at a next offset (`capBound`), so a topic within `max_messages` only
+because of interior offset gaps skips the cut query until enough is published (`capScans`
+counts those queries for tests). `keepCap` runs after the pass commits and `DeleteTopic` forgets
+the bound in its transaction; that is safe because the broker serializes both under the topic's
+lock, and `createdAt` tells a recreated topic apart.
 
 ## Data-directory lock (R-30)
 
@@ -98,8 +107,8 @@ Never edit or regenerate an existing fixture.
 
 ## Changing the storage format
 
-1. Change `schema` for new databases and write a `migration{from: N, migrate}` that upgrades
-   format N in the open's transaction; add it to `migrations`.
+1. Change `schema` for new databases and write a `Migration{From: N, Migrate}` that upgrades
+   format N in the open's transaction; add it to `buildFormat.Migrations`.
 2. Bump `FormatVersion` (reported by `goi version --json` as `storageFormat`).
 3. Keep every committed fixture passing `TestCompatFixtures`; a fixture that can no longer be read
    is a compatibility break to handle (migration or a clear `ErrIncompatibleStore`), not a fixture

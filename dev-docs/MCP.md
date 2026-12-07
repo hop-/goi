@@ -78,10 +78,16 @@ from `tools.go`; `TestToolAnnotations` pins them.
 - Dials `--url` (`GOI_URL`, default `quic://127.0.0.1:4554`, with `--ca-file`/`--insecure`)
   within 10 s, exits 1 if it can't; then serves `mcpserver.New(remote.NewRedialing(c, dial), …)`
   over stdin/stdout (`ServeIO`). It never opens storage, so it runs next to the server.
-- **Redial:** once the connection's `Done` closes (a server restart), the next call redials: at
-  most one dial per call, failed dials back off 100 ms → 5 s (calls inside the backoff fail
-  `unavailable` without dialing). A failed call is never retried, since a failed publish may have
-  committed. `Backend.Close` closes the current connection.
+- **Redial:** once the connection's `Done` closes (a server restart), the next call redials:
+  concurrent calls share one dial (`startDialLocked` → `runDial` on its own goroutine, with a ctx
+  from `context.WithoutCancel` of the first call's), each waiting only as long as its own ctx
+  allows; the backend's mutex is never held across a dial. Failed dials back off 100 ms → 5 s
+  (calls inside the backoff fail `unavailable` without dialing). A failed call is never retried,
+  since a failed publish may have committed (`TestBridgeDropMidCallNotRetried`).
+- `Backend.Close` closes the current connection and cancels a dial in flight without waiting for
+  it: waiters fail `unavailable` (closed), and a connection the dial still makes is closed on the
+  `runDial` goroutine. That goroutine is the one exception to "every goroutine is joined on
+  shutdown" (DEVELOPMENT.md): it ends when the Dialer returns, which Close's cancel bounds.
 - `--mcp-admin` (`MCP_ADMIN`) and `--mcp-max-result-bytes` apply to the bridge itself.
 - stdout carries only MCP messages; logs go to stderr. EOF on stdin ends the bridge with exit 0;
   requests still in flight at EOF are cancelled (an SDK behaviour, so clients keep stdin open

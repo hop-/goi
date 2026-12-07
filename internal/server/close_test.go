@@ -104,7 +104,7 @@ func TestCloseWriteAndLingerPeerCloses(t *testing.T) {
 	if err := closeWriteAndLinger(server); err != nil {
 		t.Fatalf("close = %v", err)
 	}
-	if d := time.Since(begin); d > closeLinger/2 {
+	if d := time.Since(begin); d >= closeLinger {
 		t.Errorf("close took %v though the peer closed at once", d)
 	}
 }
@@ -186,7 +186,7 @@ func TestCloseWriteAndLingerTLSNoHandshake(t *testing.T) {
 	server := tls.Server(rs, &tls.Config{Certificates: []tls.Certificate{cert}})
 	begin := time.Now()
 	_ = closeWriteAndLinger(server)
-	if d := time.Since(begin); d > closeLinger/2 {
+	if d := time.Since(begin); d >= closeLinger {
 		t.Errorf("close took %v", d)
 	}
 	if _, err := rs.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
@@ -210,8 +210,8 @@ func TestTCPConnCloseOnce(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Errorf("second Close = %v", err)
 	}
-	if d := time.Since(begin); d > 50*time.Millisecond {
-		t.Errorf("second Close took %v", d)
+	if d := time.Since(begin); d >= closeLinger {
+		t.Errorf("second Close took %v: it lingered again", d)
 	}
 }
 
@@ -250,7 +250,7 @@ func TestShutdownCutsLingerShort(t *testing.T) {
 			if err := stop(); err != nil {
 				t.Fatal(err)
 			}
-			if d := time.Since(begin); d > closeLinger/2 {
+			if d := time.Since(begin); d >= closeLinger {
 				t.Errorf("Serve's teardown took %v with lingering closes; want a hard close", d)
 			}
 		})

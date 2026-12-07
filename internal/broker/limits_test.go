@@ -10,7 +10,7 @@ import (
 
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/store/memory"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 )
 
 // R-17: topic and group names.
@@ -308,7 +308,7 @@ func TestUpdatePendingStoreErrors(t *testing.T) {
 
 func TestNewValidatesOptions(t *testing.T) {
 	store := memory.New()
-	clk := testutil.NewFakeClock(t0)
+	clk := fakeclock.New(t0)
 	tests := []struct {
 		name   string
 		store  broker.Store
@@ -445,5 +445,5 @@ func TestSystemClock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("After did not fire")
 	}
-	var _ broker.Clock = testutil.NewFakeClock(t0) // the fake satisfies Clock
+	var _ broker.Clock = fakeclock.New(t0) // the fake satisfies Clock
 }

@@ -153,18 +153,18 @@ func TestR10RunAppliesRetentionOnInterval(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- e.b.Run(ctx) }()
 
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	e.clk.Advance(time.Minute - time.Millisecond)
 	if n := len(e.peekAll(t, "t")); n != 3 {
 		t.Fatalf("retention ran before its interval: %d messages", n)
 	}
 	e.clk.Advance(time.Millisecond)
-	waitTimers(t, e.clk, 1) // Run applied retention and waits for the next interval
+	e.clk.WaitTimers(t, 1) // Run applied retention and waits for the next interval
 	eqOffsets(t, "after one interval", msgOffsets(e.peekAll(t, "t")), []int64{3})
 
 	e.publish(t, "t", "4")
 	e.clk.Advance(time.Minute)
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	eqOffsets(t, "after two intervals", msgOffsets(e.peekAll(t, "t")), []int64{4})
 
 	cancel()

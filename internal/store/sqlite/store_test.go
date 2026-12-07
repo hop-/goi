@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/hop-/goi/internal/broker"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -196,11 +196,11 @@ func TestReadMessagesChunks(t *testing.T) {
 
 // withFormat raises the current format to v for one test, with migs as
 // the registered migrations.
-func withFormat(t *testing.T, v int, migs ...migration) {
+func withFormat(t *testing.T, v int, migs ...Migration) {
 	t.Helper()
-	oldV, oldM := currentFormat, migrations
-	currentFormat, migrations = v, migs
-	t.Cleanup(func() { currentFormat, migrations = oldV, oldM })
+	old := buildFormat
+	buildFormat = Format{Version: v, Migrations: migs}
+	t.Cleanup(func() { buildFormat = old })
 }
 
 func TestFormatNewFileIsMarked(t *testing.T) {
@@ -372,7 +372,7 @@ func TestFormatMigration(t *testing.T) {
 	t.Run("failing migration changes nothing", func(t *testing.T) {
 		dir := formatOneDir(t)
 		path := filepath.Join(dir, FileName)
-		withFormat(t, 2, migration{from: 1, migrate: func(ctx context.Context, tx *sql.Tx) error {
+		withFormat(t, 2, Migration{From: 1, Migrate: func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "CREATE TABLE half_done (x INTEGER)"); err != nil {
 				return err
 			}
@@ -397,7 +397,7 @@ func TestFormatMigration(t *testing.T) {
 		dir := formatOneDir(t)
 		path := filepath.Join(dir, FileName)
 		var sawVersion int64 = -1
-		withFormat(t, 2, migration{from: 1, migrate: func(ctx context.Context, tx *sql.Tx) error {
+		withFormat(t, 2, Migration{From: 1, Migrate: func(ctx context.Context, tx *sql.Tx) error {
 			// user_version is set after the migration.
 			if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&sawVersion); err != nil {
 				return err
@@ -440,7 +440,7 @@ func TestFormatMigration(t *testing.T) {
 	t.Run("two versions behind is too old", func(t *testing.T) {
 		dir := formatOneDir(t)
 		path := filepath.Join(dir, FileName)
-		withFormat(t, 3, migration{from: 1, migrate: func(context.Context, *sql.Tx) error { return nil }})
+		withFormat(t, 3, Migration{From: 1, Migrate: func(context.Context, *sql.Tx) error { return nil }})
 		exec(t, rawDB(t, path), "PRAGMA user_version = 1")
 		_, err := Open(ctx, dir, Options{Logger: quiet})
 		if !errors.Is(err, ErrIncompatibleStore) || !strings.Contains(err.Error(), "storage format 1") {
@@ -565,7 +565,7 @@ func newBroker(t *testing.T, s broker.Store, clock broker.Clock) *broker.Broker 
 func TestR12CloseReopenKeepsState(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	clock := testutil.NewFakeClock(time.UnixMilli(1_760_000_000_000))
+	clock := fakeclock.New(time.UnixMilli(1_760_000_000_000))
 	s, err := Open(ctx, dir, Options{Logger: quiet})
 	if err != nil {
 		t.Fatal(err)
@@ -764,5 +764,64 @@ func TestCorruptHeadersFailRead(t *testing.T) {
 	}
 	if _, err := s.ReadMessages(ctx, "t", []int64{1}); err == nil {
 		t.Fatal("ReadMessages: want an error")
+	}
+}
+
+// 019 F-029: Options.Format replaces this build's format for one Open, as
+// other packages' tests use it: with NoUpgrade a file one format behind is
+// ErrNeedsUpgrade and left as it is; without it the given migration runs
+// and user_version becomes the given version. buildFormat is untouched.
+func TestOptionsFormat(t *testing.T) {
+	ctx := context.Background()
+	next := func(ran *bool) *Format {
+		return &Format{Version: FormatVersion + 1, Migrations: []Migration{{
+			From:    FormatVersion,
+			Migrate: func(context.Context, *sql.Tx) error { *ran = true; return nil },
+		}}}
+	}
+	dir := t.TempDir()
+	s, err := Open(ctx, dir, Options{Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, FileName)
+
+	var ran bool
+	if _, err := Open(ctx, dir, Options{Logger: quiet, NoUpgrade: true, NoCreate: true, Format: next(&ran)}); !errors.Is(err, ErrNeedsUpgrade) {
+		t.Fatalf("Open with NoUpgrade = %v, want ErrNeedsUpgrade", err)
+	}
+	if ran {
+		t.Error("NoUpgrade ran the migration")
+	}
+	db := rawDB(t, path)
+	if v := pragmaInt(t, db, "user_version"); v != FormatVersion {
+		t.Errorf("user_version after the NoUpgrade open = %d, want %d", v, FormatVersion)
+	}
+	db.Close()
+
+	s, err = Open(ctx, dir, Options{Logger: quiet, Format: next(&ran)})
+	if err != nil {
+		t.Fatalf("Open with the next format = %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !ran {
+		t.Error("the given migration didn't run")
+	}
+	db = rawDB(t, path)
+	if v := pragmaInt(t, db, "user_version"); v != FormatVersion+1 {
+		t.Errorf("user_version after the upgrade = %d, want %d", v, FormatVersion+1)
+	}
+	db.Close()
+	if buildFormat.Version != FormatVersion {
+		t.Errorf("buildFormat.Version = %d, want %d: Options.Format must not change it", buildFormat.Version, FormatVersion)
+	}
+	// This build's format now meets a newer file.
+	if _, err := Open(ctx, dir, Options{Logger: quiet}); !errors.Is(err, ErrIncompatibleStore) {
+		t.Errorf("Open of the upgraded file with this build's format = %v, want ErrIncompatibleStore", err)
 	}
 }

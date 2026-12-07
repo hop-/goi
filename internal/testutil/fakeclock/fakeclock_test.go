@@ -1,4 +1,4 @@
-package testutil
+package fakeclock
 
 import (
 	"sync/atomic"
@@ -9,7 +9,7 @@ import (
 var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func TestFakeClockNowAdvanceSet(t *testing.T) {
-	c := NewFakeClock(t0)
+	c := New(t0)
 	if !c.Now().Equal(t0) {
 		t.Fatalf("Now = %v", c.Now())
 	}
@@ -28,7 +28,7 @@ func TestFakeClockNowAdvanceSet(t *testing.T) {
 }
 
 func TestFakeClockAfter(t *testing.T) {
-	c := NewFakeClock(t0)
+	c := New(t0)
 	ch := c.After(10 * time.Second)
 	if c.Waiters() != 1 {
 		t.Fatalf("Waiters = %d", c.Waiters())
@@ -54,7 +54,7 @@ func TestFakeClockAfter(t *testing.T) {
 }
 
 func TestFakeClockAfterNonPositive(t *testing.T) {
-	c := NewFakeClock(t0)
+	c := New(t0)
 	for _, d := range []time.Duration{0, -time.Second} {
 		select {
 		case got := <-c.After(d):
@@ -71,7 +71,7 @@ func TestFakeClockAfterNonPositive(t *testing.T) {
 }
 
 func TestFakeClockAfterFunc(t *testing.T) {
-	c := NewFakeClock(t0)
+	c := New(t0)
 	ran := make(chan struct{})
 	s := c.AfterFunc(time.Second, func() { close(ran) })
 	c.Advance(time.Second)
@@ -89,7 +89,7 @@ func TestFakeClockAfterFunc(t *testing.T) {
 // Advance, like time.AfterFunc (F-009).
 func TestFakeClockAfterFuncNonPositive(t *testing.T) {
 	for _, d := range []time.Duration{0, -time.Second} {
-		c := NewFakeClock(t0)
+		c := New(t0)
 		ran := make(chan struct{})
 		s := c.AfterFunc(d, func() { close(ran) })
 		select {
@@ -107,7 +107,7 @@ func TestFakeClockAfterFuncNonPositive(t *testing.T) {
 }
 
 func TestFakeClockAfterFuncStop(t *testing.T) {
-	c := NewFakeClock(t0)
+	c := New(t0)
 	var ran atomic.Bool
 	s := c.AfterFunc(time.Second, func() { ran.Store(true) })
 	if !s.Stop() {
@@ -124,7 +124,7 @@ func TestFakeClockAfterFuncStop(t *testing.T) {
 }
 
 func TestFakeClockFiresInDeadlineOrder(t *testing.T) {
-	c := NewFakeClock(t0)
+	c := New(t0)
 	late := c.After(3 * time.Second)
 	early := c.After(time.Second)
 	mid := c.After(2 * time.Second)
@@ -139,7 +139,7 @@ func TestFakeClockFiresInDeadlineOrder(t *testing.T) {
 }
 
 func TestFakeClockBlockUntil(t *testing.T) {
-	c := NewFakeClock(t0)
+	c := New(t0)
 	got := make(chan time.Time, 1)
 	go func() { got <- <-c.After(time.Second) }()
 	c.BlockUntil(1) // the goroutine is now waiting
@@ -149,4 +149,21 @@ func TestFakeClockBlockUntil(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiter not woken")
 	}
+}
+
+// TestFakeClockWaitTimers: WaitTimers returns once the code under test arms
+// the timers it waits for.
+func TestFakeClockWaitTimers(t *testing.T) {
+	c := New(t0)
+	go func() {
+		<-c.After(time.Minute)
+	}()
+	go func() {
+		<-c.After(time.Hour)
+	}()
+	c.WaitTimers(t, 2)
+	if n := c.Waiters(); n != 2 {
+		t.Fatalf("Waiters = %d, want 2", n)
+	}
+	c.Advance(time.Hour) // let both goroutines end
 }

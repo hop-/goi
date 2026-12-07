@@ -21,7 +21,7 @@ func (ts *topicState) wait() <-chan struct{} {
 func (b *Broker) fetchWait(ctx context.Context, req FetchRequest, limit int, wait time.Duration) ([]Delivery, error) {
 	// Hold the topic's state for the whole wait, so a publish's signal
 	// finds the notifier this fetch waits on.
-	ts, err := b.acquireExisting(ctx, req.Topic)
+	ts, read, err := b.acquireExisting(ctx, req.Topic)
 	if err != nil {
 		return nil, err
 	}
@@ -29,7 +29,8 @@ func (b *Broker) fetchWait(ctx context.Context, req FetchRequest, limit int, wai
 	var timeout <-chan time.Time
 	for {
 		woken := ts.wait()
-		out, wake, err := b.fetchOnce(ctx, req, limit)
+		out, wake, err := b.fetchOnce(ctx, req, limit, read)
+		read = topicRead{} // only the first attempt can reuse it
 		if err != nil || len(out) > 0 || wait <= 0 {
 			return out, err
 		}
@@ -46,7 +47,7 @@ func (b *Broker) fetchWait(ctx context.Context, req FetchRequest, limit int, wai
 		case <-timeout:
 			// One last look, so a wake-up that raced with the timeout
 			// isn't lost.
-			out, _, err := b.fetchOnce(ctx, req, limit)
+			out, _, err := b.fetchOnce(ctx, req, limit, topicRead{})
 			if err != nil && ctx.Err() != nil {
 				return nil, nil // the wait is over anyway: an empty result
 			}

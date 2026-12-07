@@ -51,7 +51,7 @@ func TestDrainEndsLongPoll(t *testing.T) {
 		callOK(t, cs, "fetch", map[string]any{"topic": "t", "group": "g", "wait_seconds": 30}, &out)
 		done <- out
 	}()
-	waitParked(t, clk, 1) // the fetch is waiting
+	clk.WaitTimers(t, 1) // the fetch is waiting
 	if s.Draining() {
 		t.Fatal("draining before Drain")
 	}
@@ -250,7 +250,8 @@ func TestHTTPListener(t *testing.T) {
 // Shutdown past its deadline cancels the requests left and closes their
 // connections.
 func TestHTTPListenerShutdownTimeout(t *testing.T) {
-	s := newServer(t, slowBackend{BrokerBackend{Broker: newBroker(t, nil)}}, Options{})
+	entered := make(chan struct{}, 1)
+	s := newServer(t, slowBackend{BrokerBackend{Broker: newBroker(t, nil)}, entered}, Options{})
 	l := NewHTTPListener("127.0.0.1:0", nil, s, HTTPOptions{}, slog.New(slog.DiscardHandler))
 	if err := l.Listen(context.Background()); err != nil {
 		t.Fatal(err)
@@ -261,7 +262,11 @@ func TestHTTPListenerShutdownTimeout(t *testing.T) {
 	go func() {
 		_, _ = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_topics", Arguments: map[string]any{}})
 	}()
-	time.Sleep(100 * time.Millisecond)
+	select { // the request is in the backend: Shutdown can't finish it
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("list_topics never reached the backend")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	if err := l.Shutdown(ctx); err == nil {
@@ -277,10 +282,18 @@ func TestHTTPListenerShutdownTimeout(t *testing.T) {
 	}
 }
 
-// slowBackend blocks list_topics until its context ends.
-type slowBackend struct{ BrokerBackend }
+// slowBackend blocks list_topics until its context ends, and signals
+// entered (when not nil) as a call starts.
+type slowBackend struct {
+	BrokerBackend
+	entered chan struct{}
+}
 
-func (slowBackend) ListTopics(ctx context.Context) ([]TopicInfo, error) {
+func (b slowBackend) ListTopics(ctx context.Context) ([]TopicInfo, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
 	<-ctx.Done()
 	return nil, ctx.Err()
 }

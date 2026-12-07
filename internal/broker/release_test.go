@@ -10,7 +10,7 @@ import (
 	"github.com/hop-/goi/internal/broker"
 	"github.com/hop-/goi/internal/store/memory"
 	"github.com/hop-/goi/internal/store/sqlite"
-	"github.com/hop-/goi/internal/testutil"
+	"github.com/hop-/goi/internal/testutil/fakeclock"
 )
 
 // R-38: ReleaseDeliveries gives back a fetch's deliveries without using up
@@ -172,7 +172,7 @@ func TestR38ReleasePersistsOnEveryStore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := open(t)
 			t.Cleanup(func() { _ = s.Close() })
-			b, err := broker.New(s, testutil.NewFakeClock(t0), nil, testOptions())
+			b, err := broker.New(s, fakeclock.New(t0), nil, testOptions())
 			if err != nil {
 				t.Fatal(err)
 			}

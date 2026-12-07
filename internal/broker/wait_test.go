@@ -9,38 +9,28 @@ import (
 	"github.com/hop-/goi/internal/broker"
 )
 
-// R-11, AC-9: a waiting fetch returns within 50 ms of a publish. The fake
-// clock never moves, so only the publish can wake the fetch; the 50 ms
-// latency is real time, so it is the best of a few attempts, which a
-// loaded CI box under -race doesn't fail by chance.
+// R-11, AC-9: a waiting fetch wakes on a publish, not on its wait timeout.
+// The fake clock never moves, so the fetch's return itself shows the
+// publish woke it; the test also checks the clock still reads the start
+// time. No real-time bound is needed (019 F-036).
 func TestR11WakesOnPublish(t *testing.T) {
-	const attempts = 3
-	best := time.Duration(-1)
-	for range attempts {
-		e := newEnv(t)
-		e.createTopic(t, "t", broker.SettingsUpdate{})
-		ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Max: 10, Wait: broker.MaxWait})
-		waitTimers(t, e.clk, 1) // the wait timeout: the fetch is waiting
-		notReturned(t, ch)
+	e := newEnv(t)
+	e.createTopic(t, "t", broker.SettingsUpdate{})
+	ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Max: 10, Wait: broker.MaxWait})
+	e.clk.WaitTimers(t, 1) // the wait timeout: the fetch is waiting
+	notReturned(t, ch)
 
-		start := time.Now()
-		e.publish(t, "t", "hello")
-		r := result(t, ch)
-		elapsed := time.Since(start)
-		if r.err != nil || len(r.ds) != 1 || string(r.ds[0].Payload) != "hello" {
-			t.Fatalf("fetch = %+v, %v", r.ds, r.err)
-		}
-		if broker.TopicStates(e.b) != 0 {
-			t.Fatalf("topic states = %d after the fetch returned", broker.TopicStates(e.b))
-		}
-		if best < 0 || elapsed < best {
-			best = elapsed
-		}
-		if best <= 50*time.Millisecond {
-			return
-		}
+	e.publish(t, "t", "hello")
+	r := result(t, ch)
+	if r.err != nil || len(r.ds) != 1 || string(r.ds[0].Payload) != "hello" {
+		t.Fatalf("fetch = %+v, %v", r.ds, r.err)
 	}
-	t.Errorf("fetch returned %v after the publish at best (%d attempts), want within 50ms", best, attempts)
+	if now := e.clk.Now(); !now.Equal(t0) {
+		t.Errorf("fake clock at %v, want %v: the fetch returned only after the clock moved", now, t0)
+	}
+	if broker.TopicStates(e.b) != 0 {
+		t.Fatalf("topic states = %d after the fetch returned", broker.TopicStates(e.b))
+	}
 }
 
 // R-11: a message already available returns at once, without arming any
@@ -63,7 +53,7 @@ func TestR11WakesOnDeadlineExpiry(t *testing.T) {
 	e.publish(t, "t", "x")
 	e.fetch(t, "t", "g", 1)
 	ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 2) // timeout and expiry
+	e.clk.WaitTimers(t, 2) // timeout and expiry
 	e.clk.Advance(10*time.Second - time.Millisecond)
 	notReturned(t, ch)
 	e.clk.Advance(time.Millisecond)
@@ -82,7 +72,7 @@ func TestR11OtherGroupsExpiry(t *testing.T) {
 	e.fetch(t, "t", "g", 1)
 	e.ack(t, "t", "g", 1)
 	ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: 20 * time.Second})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	e.clk.Advance(10 * time.Second) // "other"'s deadline
 	notReturned(t, ch)
 	e.clk.Advance(10 * time.Second)
@@ -99,7 +89,7 @@ func TestR11WakesOnNack(t *testing.T) {
 		e.publish(t, "t", "x")
 		e.fetch(t, "t", "g", 1)
 		ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-		waitTimers(t, e.clk, 2)
+		e.clk.WaitTimers(t, 2)
 		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1)}); err != nil {
 			t.Fatal(err)
 		}
@@ -112,11 +102,11 @@ func TestR11WakesOnNack(t *testing.T) {
 		e.publish(t, "t", "x")
 		e.fetch(t, "t", "g", 1) // deadline t0+10s
 		ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-		waitTimers(t, e.clk, 2)
+		e.clk.WaitTimers(t, 2)
 		if _, err := e.b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(1), Delay: 2 * time.Second}); err != nil {
 			t.Fatal(err)
 		}
-		waitTimers(t, e.clk, 3) // woken, nothing yet, a new expiry timer at t0+2s
+		e.clk.WaitTimers(t, 3) // woken, nothing yet, a new expiry timer at t0+2s
 		notReturned(t, ch)
 		e.clk.Advance(2 * time.Second)
 		if r := result(t, ch); r.err != nil || len(r.ds) != 1 {
@@ -134,7 +124,7 @@ func TestR7ExtendEarlierDeadlineWakesWaiters(t *testing.T) {
 	e.publish(t, "t", "x")
 	e.fetch(t, "t", "g", 1) // deadline t0+20s
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 2) // timeout t0+30s, expiry t0+20s
+	e.clk.WaitTimers(t, 2) // timeout t0+30s, expiry t0+20s
 	if _, err := e.b.UpdateTopic(ctx, "t", broker.SettingsUpdate{AckWait: ptr(5 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +132,7 @@ func TestR7ExtendEarlierDeadlineWakesWaiters(t *testing.T) {
 	if err != nil || len(res.Extended) != 1 {
 		t.Fatalf("Extend = %+v, %v", res, err)
 	}
-	waitTimers(t, e.clk, 3) // re-armed at t0+5s
+	e.clk.WaitTimers(t, 3) // re-armed at t0+5s
 	e.clk.Advance(5 * time.Second)
 	r := result(t, ch)
 	if r.err != nil || len(r.ds) != 1 || r.ds[0].DeliveryCount != 2 {
@@ -172,7 +162,7 @@ func TestR11WakesOnDeadLetter(t *testing.T) {
 	var armed int
 	parked := func(t *testing.T) {
 		t.Helper()
-		waitTimers(t, e.clk, armed+1)
+		e.clk.WaitTimers(t, armed+1)
 	}
 
 	t.Run("nack dead_letter", func(t *testing.T) {
@@ -212,7 +202,7 @@ func TestR11WakesOnReset(t *testing.T) {
 	e.fetch(t, "t", "g", 1)
 	e.ack(t, "t", "g", 1)
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	if _, err := e.b.ResetGroup(ctx, "t", "g", broker.ResetTarget{Kind: broker.ResetEarliest}); err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +221,7 @@ func TestR11WakesOnReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	if n, err := e.b.ReplayDLQ(ctx, "t", 0); err != nil || n != 1 {
 		t.Fatalf("ReplayDLQ = %d, %v", n, err)
 	}
@@ -247,7 +237,7 @@ func TestR11DeleteAndPurgeWakeWaiters(t *testing.T) {
 	e := newEnv(t)
 	e.createTopic(t, "t", broker.SettingsUpdate{})
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	if err := e.b.PurgeTopic(ctx, "t"); err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +264,7 @@ func TestR11EmptyAfterWait(t *testing.T) {
 			e := newEnv(t)
 			e.createTopic(t, "t", broker.SettingsUpdate{})
 			ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: tc.wait})
-			waitTimers(t, e.clk, 1)
+			e.clk.WaitTimers(t, 1)
 			e.clk.Advance(tc.after - time.Millisecond)
 			notReturned(t, ch)
 			e.clk.Advance(time.Millisecond)
@@ -304,7 +294,7 @@ func TestR11ContextCancel(t *testing.T) {
 	e.createTopic(t, "t", broker.SettingsUpdate{})
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	start := time.Now()
 	cancel()
 	r := result(t, ch)
@@ -327,7 +317,7 @@ func TestR11CancelRacingTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: time.Second})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	// The final look sees a cancelled ctx (the store reports it).
 	e.store.failOn("GetTopic", context.Canceled)
 	cancel()
@@ -353,7 +343,7 @@ func TestR11TimeoutThenCancelledFinalLook(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: time.Second})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	e.store.onCall("GetTopic", cancel)
 	e.store.failOn("GetTopic", context.Canceled)
 	e.clk.Advance(time.Second)
@@ -371,7 +361,7 @@ func TestR11FinalLookError(t *testing.T) {
 	e := newEnv(t)
 	e.createTopic(t, "t", broker.SettingsUpdate{})
 	ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: time.Second})
-	waitTimers(t, e.clk, 1)
+	e.clk.WaitTimers(t, 1)
 	e.store.failOn("GetTopic", broker.ErrUnavailable)
 	e.clk.Advance(time.Second)
 	wantCode(t, "final look", result(t, ch).err, broker.ErrUnavailable)
@@ -417,7 +407,7 @@ func TestR11NoStoreCallsWhileWaiting(t *testing.T) {
 	e.publish(t, "t", "x")
 	e.fetch(t, "t", "g", 1)
 	ch := startFetch(context.Background(), e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: broker.MaxWait})
-	waitTimers(t, e.clk, 2)
+	e.clk.WaitTimers(t, 2)
 	before := e.store.calls.Load()
 	time.Sleep(100 * time.Millisecond) // real time passes; the fake clock doesn't
 	if calls := e.store.calls.Load() - before; calls != 0 {

@@ -233,7 +233,7 @@ func TestNoUpgradeLeavesPreviousFormat(t *testing.T) {
 			dir := formatOneDir(t)
 			path := filepath.Join(dir, FileName)
 			ran := false
-			withFormat(t, 2, migration{from: 1, migrate: func(ctx context.Context, tx *sql.Tx) error {
+			withFormat(t, 2, Migration{From: 1, Migrate: func(ctx context.Context, tx *sql.Tx) error {
 				ran = true
 				_, err := tx.ExecContext(ctx, "CREATE TABLE added_in_v2 (x INTEGER)")
 				return err

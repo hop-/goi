@@ -29,7 +29,7 @@ func fetchFrame(id uint64, r *goiv1.Fetch) *goiv1.Frame {
 func TestR38CancelWaitingFetch(t *testing.T) {
 	for _, tc := range transports() {
 		t.Run(tc.name, func(t *testing.T) {
-			b := newBroker(t)
+			b, clk := newClockBroker(t)
 			srv := startServer(t, tc, newHandler(b))
 			c := srv.connect(t, nil)
 			ctx := context.Background()
@@ -37,8 +37,9 @@ func TestR38CancelWaitingFetch(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.send(t, fetchFrame(1, &goiv1.Fetch{Topic: "t", Group: "g", WaitMs: 30000}))
+			clk.WaitTimers(t, 1) // the broker has parked the fetch (019 F-014)
 			c.send(t, cancelFrame(1))
-			f := c.next(t) // within next's 10 s, far below the 30 s wait
+			f := c.next(t) // the fake clock never moves: only the Cancel ends the wait
 			if f.GetRequestId() != 1 {
 				t.Fatalf("answer = %v", f)
 			}
@@ -145,7 +146,10 @@ func TestR38CancelAfterCommitReleases(t *testing.T) {
 	}
 }
 
-// A failed release is logged; the fetch still answers cancelled.
+// A failed release is logged; the fetch still answers cancelled. One
+// transport is enough: the release and its log happen in the session's
+// request handling (requests.go), above the transport, which the other
+// R-38 tests here run on every transport (019 F-014).
 func TestR38ReleaseFailureLogged(t *testing.T) {
 	inner := newBroker(t)
 	b := &commitThenWait{Broker: inner, fetched: make(chan struct{}), releaseErr: broker.ErrUnavailable}

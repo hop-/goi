@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hop-/goi/internal/broker"
 
@@ -60,6 +61,9 @@ type Options struct {
 	// With NoCreate too, the format check only reads the file
 	// (goi utils verify).
 	NoUpgrade bool
+	// Format is the storage format to check the file against; nil means
+	// this build's (FormatVersion and its migrations). Only tests set it.
+	Format *Format
 }
 
 // Store is a broker.Store backed by SQLite. It is safe for concurrent use.
@@ -80,6 +84,18 @@ type Store struct {
 	inflight  sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
+
+	// capMu guards caps, the count-cap bounds retention keeps per topic
+	// id (capBound, F-027).
+	capMu sync.Mutex
+	caps  map[int64]capBound
+	// capScans counts the count-cap queries that look for the cut; tests
+	// read it to see that a topic within its cap skips them. It stays a
+	// field: the skip leaves nothing else to observe (the result is the
+	// same either way), the counter is unexported and costs one atomic
+	// add per cut query, and a package-level counter would be shared by
+	// parallel tests (020 F-009).
+	capScans atomic.Int64
 }
 
 var _ broker.Store = (*Store)(nil)
@@ -140,10 +156,14 @@ func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 	if lock.unsupported {
 		opts.Logger.Warn("data-directory locking is not supported on "+runtime.GOOS+"; never run two goi processes on one data directory", "dir", dir)
 	}
-	if err := checkFormat(ctx, path, opts.NoCreate, opts.NoUpgrade, opts.Logger); err != nil {
+	format := buildFormat
+	if opts.Format != nil {
+		format = *opts.Format
+	}
+	if err := checkFormat(ctx, path, format, opts.NoCreate, opts.NoUpgrade, opts.Logger); err != nil {
 		return nil, err
 	}
-	s := &Store{path: path, log: opts.Logger, lock: lock}
+	s := &Store{path: path, log: opts.Logger, lock: lock, caps: make(map[int64]capBound)}
 
 	w, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {

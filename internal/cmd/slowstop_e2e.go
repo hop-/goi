@@ -15,7 +15,7 @@ import (
 // (context.AfterFunc(ctx, stop)) lets a second signal kill the process.
 // The test waits for the line printed here before it sends that signal.
 func init() {
-	testShutdownHook = func(stderr io.Writer) {
+	e2eShutdownHook = func(stderr io.Writer) {
 		fmt.Fprintln(stderr, "e2e: slow shutdown hook: blocking until a second signal")
 		time.Sleep(time.Hour)
 	}

@@ -44,12 +44,12 @@ func (b *Broker) UpdateTopic(ctx context.Context, name string, upd SettingsUpdat
 	if IsDLQ(name) && upd.MaxDeliver != nil && *upd.MaxDeliver != 0 {
 		return TopicInfo{}, fmt.Errorf("%s: topic %q: %w: a dead-letter topic's max_deliver is always 0", op, name, ErrInvalidArgument)
 	}
-	unlock, err := b.lockExisting(ctx, name)
+	unlock, read, err := b.lockExisting(ctx, name)
 	if err != nil {
 		return TopicInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
 	defer unlock()
-	info, err := b.store.GetTopic(ctx, name)
+	info, err := b.topicInfo(ctx, name, read)
 	if err != nil {
 		return TopicInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
@@ -61,6 +61,7 @@ func (b *Broker) UpdateTopic(ctx context.Context, name string, upd SettingsUpdat
 		return TopicInfo{}, fmt.Errorf("%s: topic %q: %w", op, name, err)
 	}
 	info, err = b.store.UpdateTopic(ctx, name, s)
+	b.topicWritten() // even on an error: the write may have happened
 	if err != nil {
 		return TopicInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
@@ -107,11 +108,12 @@ func (b *Broker) adminTopic(ctx context.Context, op, name string, f func() error
 	if err := ValidateName("topic", name); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	unlock, err := b.lockExisting(ctx, name)
+	unlock, _, err := b.lockExisting(ctx, name)
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	err = f()
+	b.topicWritten() // a delete; a purge leaves the info alone, but counting it costs only a reread
 	unlock()
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
@@ -132,7 +134,7 @@ func (b *Broker) ResetGroup(ctx context.Context, topic, group string, target Res
 	if err := validateNames(topic, group); err != nil {
 		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
-	unlock, err := b.lockExisting(ctx, topic)
+	unlock, _, err := b.lockExisting(ctx, topic)
 	if err != nil {
 		return GroupInfo{}, fmt.Errorf("%s: %w", op, err)
 	}
@@ -154,7 +156,7 @@ func (b *Broker) DeleteGroup(ctx context.Context, topic, group string) error {
 	if err := validateNames(topic, group); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	unlock, err := b.lockExisting(ctx, topic)
+	unlock, _, err := b.lockExisting(ctx, topic)
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
@@ -193,11 +195,11 @@ func (b *Broker) ReplayDLQ(ctx context.Context, topic string, limit int) (int, e
 	dlq := DLQName(topic)
 	// Both must exist; checked DLQ first, as the stores do, so a missing
 	// pair reports the DLQ. Unknown names allocate no topic state.
-	dlqTS, err := b.acquireExisting(ctx, dlq)
+	dlqTS, _, err := b.acquireExisting(ctx, dlq)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", op, err)
 	}
-	topicTS, err := b.acquireExisting(ctx, topic)
+	topicTS, _, err := b.acquireExisting(ctx, topic)
 	if err != nil {
 		b.release(dlq, dlqTS)
 		return 0, fmt.Errorf("%s: %w", op, err)

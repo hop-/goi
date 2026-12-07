@@ -14,6 +14,12 @@ import (
 
 // readUntil reads frames from the client until one matches, skipping
 // keepalive pings and others; nil when the connection ends first.
+//
+// Note: the client's writer picks among ready frames at random, so a
+// Cancel may follow a request sent after it (020 F-014). A script that
+// reads a Cancel and then another request must accept either order, or
+// wait only for a request that can't exist before the frame it read, such
+// as a give-back Nack after the answer the script wrote.
 func readUntil(t *testing.T, conn net.Conn, match func(*goiv1.Frame) bool) *goiv1.Frame {
 	t.Helper()
 	for {
@@ -33,6 +39,16 @@ func hourAckWait(t *testing.T, c *Client, topic string) {
 		t.Fatal(err)
 	}
 }
+
+// The scripted-server R-38 tests below (late release, the abandon race,
+// request-0 errors, the Cancel flush) and the release tests in
+// close_test.go and release_fixes_test.go run over TCP only. They are
+// transport-independent: the client's R-38 bookkeeping (abandon, the
+// abandoned map, releaseLocked, the writer's Cancel queue) sits above the
+// stream interface in dial.go, which QUIC, TLS and TCP all implement with
+// the same framing, so a scripted TLS or QUIC peer would exercise the same
+// code. TestR38FetchCancelEndToEnd and TestR38LateReleaseEndToEnd run on
+// every transport against a real server (019 F-014).
 
 // R-38 end to end, over TCP, TLS and QUIC: a Fetch whose ctx ends during a
 // long poll tells the server, so a message published afterwards is not
@@ -60,6 +76,53 @@ func TestR38FetchCancelEndToEnd(t *testing.T) {
 			ds, err := other.Fetch(testCtx(t), topic, "g", FetchOptions{Wait: 10 * time.Second})
 			if err != nil || len(ds) != 1 {
 				t.Fatalf("other consumer: %+v %v (the message stayed pending)", ds, err)
+			}
+			if err := ds[0].Ack(testCtx(t)); err != nil {
+				t.Errorf("ack: %v", err)
+			}
+		})
+	}
+}
+
+// R-38 end to end, over TCP, TLS and QUIC: a fetch whose caller gives up
+// after the server answered it with a delivery (the late answer) has the
+// delivery given back by the client: another consumer gets it at once,
+// despite an hour's ack wait (019 F-014).
+func TestR38LateReleaseEndToEnd(t *testing.T) {
+	for _, tr := range transports(t) {
+		t.Run(tr.name, func(t *testing.T) {
+			c := dial(t, tr.url, tr.opts...)
+			other := dial(t, tr.url, tr.opts...)
+			topic := "late-" + tr.name // tls and quic share a server
+			hourAckWait(t, c, topic)
+			if _, err := c.Publish(testCtx(t), topic, Message{Payload: []byte("x")}); err != nil {
+				t.Fatal(err)
+			}
+			// Send the fetch as Fetch does, and give up on it only once its
+			// answer has arrived but before the call took it: the server
+			// is done with the request (no Cancel can release it there), so
+			// only the client's give-back can make the delivery available.
+			fetch := &goiv1.Frame{Body: &goiv1.Frame_Fetch{Fetch: &goiv1.Fetch{Topic: topic, Group: "g", Max: 1}}}
+			var ch chan result
+			c.locked(func() { ch = c.registerLocked(fetch) })
+			c.out <- fetch
+			c.handOffDone()
+			waitFor(t, "the fetch's answer", func() bool {
+				var answered bool
+				c.locked(func() { _, pending := c.pending[fetch.GetRequestId()]; answered = !pending })
+				return answered
+			})
+			c.abandon(fetch.GetRequestId(), fetch, ch)
+
+			ds, err := other.Fetch(testCtx(t), topic, "g", FetchOptions{Wait: 10 * time.Second})
+			if err != nil || len(ds) != 1 {
+				t.Fatalf("other consumer: %+v %v (the delivery wasn't given back)", ds, err)
+			}
+			// The client's give-back is a Nack naming attempt 1, so this is
+			// attempt 2; a server-side release (R-38's Cancel) would have
+			// restored attempt 1 instead.
+			if ds[0].DeliveryCount != 2 {
+				t.Errorf("delivery_count after the give-back = %d, want 2 (the client's Nack)", ds[0].DeliveryCount)
 			}
 			if err := ds[0].Ack(testCtx(t)); err != nil {
 				t.Errorf("ack: %v", err)
@@ -166,11 +229,15 @@ func TestR38AbandonRacesAnswer(t *testing.T) {
 		drain(conn)
 	})
 	c := dial(t, f.url)
-	// The answer removed the request from pending (as answer does) and its
-	// send on the result channel is still to come.
-	ch := make(chan result, 1)
+	// The answer removed the request from pending (as answer does, which
+	// also counts an answer with deliveries in receiving until its call
+	// takes it, F-021) and its send on the result channel is still to come.
+	// The channel is unbuffered, so the send completes only when abandon
+	// receives it: abandon must wait for the racing answer, with no sleep
+	// to order the two (019 F-032).
+	ch := make(chan result)
+	c.locked(func() { c.receiving++ })
 	go func() {
-		time.Sleep(100 * time.Millisecond)
 		ch <- result{f: &goiv1.Frame{Body: &goiv1.Frame_FetchResult{FetchResult: &goiv1.FetchResult{
 			Deliveries: []*goiv1.Delivery{{Offset: 1, DeliveryCount: 2}},
 		}}}}
@@ -183,6 +250,12 @@ func TestR38AbandonRacesAnswer(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the racing answer was not released")
+	}
+	// abandon took the answer, so nothing holds the half-close.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Shutdown(ctx); err != nil {
+		t.Errorf("Shutdown = %v, want nil", err)
 	}
 }
 

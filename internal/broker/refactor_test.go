@@ -96,7 +96,7 @@ func TestKnownTopicReusesHeldState(t *testing.T) {
 	e.publish(t, "t", "1")
 	e.fetch(t, "t", "g", 1)
 	ch := startFetch(ctx, e.b, broker.FetchRequest{Topic: "t", Group: "g", Wait: time.Minute})
-	waitTimers(t, e.clk, 1) // the fetch is parked, holding the topic's state
+	e.clk.WaitTimers(t, 1) // the fetch is parked, holding the topic's state
 	if n := broker.TopicStates(e.b); n != 1 {
 		t.Fatalf("topic states = %d with a waiting fetch, want 1", n)
 	}
