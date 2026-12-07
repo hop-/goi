@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hop-/goi/internal/broker"
 
@@ -80,6 +81,14 @@ type Store struct {
 	inflight  sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
+
+	// capMu guards caps, the count-cap bounds retention keeps per topic
+	// id (capBound, F-027).
+	capMu sync.Mutex
+	caps  map[int64]capBound
+	// capScans counts the count-cap queries that look for the cut; tests
+	// read it to see that a topic within its cap skips them.
+	capScans atomic.Int64
 }
 
 var _ broker.Store = (*Store)(nil)
@@ -143,7 +152,7 @@ func Open(ctx context.Context, dir string, opts Options) (_ *Store, err error) {
 	if err := checkFormat(ctx, path, opts.NoCreate, opts.NoUpgrade, opts.Logger); err != nil {
 		return nil, err
 	}
-	s := &Store{path: path, log: opts.Logger, lock: lock}
+	s := &Store{path: path, log: opts.Logger, lock: lock, caps: make(map[int64]capBound)}
 
 	w, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {

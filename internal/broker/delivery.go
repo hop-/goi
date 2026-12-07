@@ -132,12 +132,15 @@ func checkFetch(req FetchRequest) (int, error) {
 // also returns the group's earliest pending deadline after the fetch
 // (zero when nothing is pending), the next time an expiry could make a
 // message available.
-func (b *Broker) fetchOnce(ctx context.Context, req FetchRequest, limit int) ([]Delivery, time.Time, error) {
+//
+// read is the topic as fetchWait's acquireExisting read it, reused when
+// still current (F-026); later attempts pass the zero topicRead.
+func (b *Broker) fetchOnce(ctx context.Context, req FetchRequest, limit int, read topicRead) ([]Delivery, time.Time, error) {
 	topic, group := req.Topic, req.Group
 	unlock := b.lockTopic(topic)
 	defer unlock()
 
-	info, err := b.store.GetTopic(ctx, topic)
+	info, err := b.topicInfo(ctx, topic, read)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -514,8 +517,9 @@ type lockedGroup struct {
 }
 
 // lockGroup checks items (count and delivery counts), takes the topic's
-// lock and reads the topic and the group. On an error nothing stays
-// locked.
+// lock and reads the topic and the group: the topic once per call, as
+// the read that checked it exists is reused when still current (F-026).
+// On an error nothing stays locked.
 func (b *Broker) lockGroup(ctx context.Context, op, topic, group string, items []AckItem) (_ *lockedGroup, err error) {
 	if len(items) > MaxFetchMessages {
 		return nil, fmt.Errorf("%s: %w: %d items; the limit is %d", op, ErrLimitExceeded, len(items), MaxFetchMessages)
@@ -525,7 +529,7 @@ func (b *Broker) lockGroup(ctx context.Context, op, topic, group string, items [
 			return nil, fmt.Errorf("%s: %w: offset %d: delivery_count %d must not be negative", op, ErrInvalidArgument, it.Offset, it.DeliveryCount)
 		}
 	}
-	unlock, err := b.lockExisting(ctx, topic)
+	unlock, read, err := b.lockExisting(ctx, topic)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -534,7 +538,7 @@ func (b *Broker) lockGroup(ctx context.Context, op, topic, group string, items [
 			unlock()
 		}
 	}()
-	info, err := b.store.GetTopic(ctx, topic)
+	info, err := b.topicInfo(ctx, topic, read)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}

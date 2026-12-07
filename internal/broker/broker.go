@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,7 +70,34 @@ type Broker struct {
 
 	mu     sync.Mutex
 	topics map[string]*topicState // only topics some call is using
+
+	// topicWrites counts changes to topics' info (settings, deletion),
+	// each made under its topic's lock. A topic read before the lock is
+	// still current under it while the count hasn't moved (topicRead).
+	topicWrites atomic.Uint64
 }
+
+// topicRead is a topic read before its lock was taken (acquireExisting),
+// with the topicWrites count from before the read.
+type topicRead struct {
+	info TopicInfo
+	gen  uint64
+	ok   bool // a read was made
+}
+
+// topicInfo returns the topic's info under its lock: r's when no topic
+// write happened since r was read, else a new read (F-026). The topic's
+// lock must be held.
+func (b *Broker) topicInfo(ctx context.Context, name string, r topicRead) (TopicInfo, error) {
+	if r.ok && b.topicWrites.Load() == r.gen {
+		return r.info, nil
+	}
+	return b.store.GetTopic(ctx, name)
+}
+
+// topicWritten counts a change to a topic's info. Call it under the
+// topic's lock, after the change.
+func (b *Broker) topicWritten() { b.topicWrites.Add(1) }
 
 // topicState is the broker's in-memory companion of a topic: the lock
 // that serializes its group-state changes and the notifier that wakes
@@ -172,20 +200,24 @@ func (b *Broker) release(name string, ts *topicState) {
 // acquireExisting is acquire for a call that needs the topic to exist.
 // When no call holds the topic's state, it first checks that the topic
 // exists, so a call on an unknown name fails with the store's not_found
-// error without allocating state. The topic can still be deleted after
-// the check; callers read it again under its lock.
-func (b *Broker) acquireExisting(ctx context.Context, name string) (*topicState, error) {
+// error without allocating state. The topic can still change or be
+// deleted after the check, so callers get the topic under its lock from
+// topicInfo, which reuses this read when no topic write came between
+// (F-026).
+func (b *Broker) acquireExisting(ctx context.Context, name string) (*topicState, topicRead, error) {
 	b.mu.Lock()
 	if ts, ok := b.topics[name]; ok {
 		ts.refs++
 		b.mu.Unlock()
-		return ts, nil
+		return ts, topicRead{}, nil
 	}
 	b.mu.Unlock()
-	if _, err := b.store.GetTopic(ctx, name); err != nil {
-		return nil, err
+	gen := b.topicWrites.Load()
+	info, err := b.store.GetTopic(ctx, name)
+	if err != nil {
+		return nil, topicRead{}, err
 	}
-	return b.acquire(name), nil
+	return b.acquire(name), topicRead{info: info, gen: gen, ok: true}, nil
 }
 
 // lockTopic takes a topic's lock, which serializes its group-state
@@ -195,13 +227,14 @@ func (b *Broker) lockTopic(name string) (unlock func()) {
 }
 
 // lockExisting is lockTopic for a call that needs the topic to exist
-// (acquireExisting).
-func (b *Broker) lockExisting(ctx context.Context, name string) (unlock func(), err error) {
-	ts, err := b.acquireExisting(ctx, name)
+// (acquireExisting). It also returns acquireExisting's read, for
+// topicInfo.
+func (b *Broker) lockExisting(ctx context.Context, name string) (unlock func(), r topicRead, err error) {
+	ts, r, err := b.acquireExisting(ctx, name)
 	if err != nil {
-		return nil, err
+		return nil, topicRead{}, err
 	}
-	return b.lockState(name, ts), nil
+	return b.lockState(name, ts), r, nil
 }
 
 // lockState locks ts, the acquired state of topic name, and returns the
