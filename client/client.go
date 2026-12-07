@@ -246,21 +246,20 @@ func (c *Client) Close() error {
 }
 
 // Shutdown closes the client gracefully. New calls fail with ErrClosed at
-// once. Fetches whose callers gave up are answered first, for up to
-// 500 ms, so deliveries that still arrive for them are given back (R-38).
-// The client then half-closes the connection, so the server finishes the
-// requests in flight; long polls (Fetch with Wait) end early with no
-// deliveries. An abandoned fetch the server never answers holds the
-// half-close for that 500 ms (releaseGrace) at most. One answered after
-// the half-close can't be given back: it is logged at Warn (WithLogger),
-// and its deliveries wait for their ack wait. Shutdown waits for every
+// once. Fetches whose callers gave up are answered first, for up to 500 ms
+// (releaseGrace), so deliveries that still arrive for them are given back
+// (R-38); an abandoned fetch the server never answers holds the half-close
+// for those 500 ms at most. The client then half-closes the connection, so
+// the server finishes the requests in flight; long polls (Fetch with Wait)
+// end early with no deliveries. An abandoned fetch answered after the
+// half-close can't be given back: it is logged at Warn (WithLogger), and
+// its deliveries wait for their ack wait. Shutdown waits for every
 // outstanding response, or for ctx to end, then closes the connection
-// (and, for QUIC, the QUIC connection). Calls still waiting then fail
-// with ErrClosed, and Shutdown
-// returns ctx's error; a writer stalled on a peer that doesn't read can't
-// hold it past ctx. Otherwise Shutdown returns only the error of its own
-// close of the connection: none when the connection had already ended.
-// Calling it again waits for the first call.
+// (and, for QUIC, the QUIC connection). Calls still waiting then fail with
+// ErrClosed, and Shutdown returns ctx's error; a writer stalled on a peer
+// that doesn't read can't hold it past ctx. Otherwise Shutdown returns only
+// the error of its own close of the connection: none when the connection
+// had already ended. Calling it again waits for the first call.
 func (c *Client) Shutdown(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closing {

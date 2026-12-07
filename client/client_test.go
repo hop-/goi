@@ -350,9 +350,11 @@ func TestOutOfOrderResponses(t *testing.T) {
 // own keepalive Ping when quiet, soon enough that a server with this
 // IDLE_TIMEOUT never sees the connection idle. The writer checks every
 // IDLE_TIMEOUT/3, so after its last frame (the Pong) the first Ping comes
-// within 2/3 of IDLE_TIMEOUT; the test allows the whole IDLE_TIMEOUT.
+// within 2/3 of IDLE_TIMEOUT; the test allows the whole IDLE_TIMEOUT. The
+// keepalive interval is real time by nature, so the bound stays, with
+// IDLE_TIMEOUT at 1.5 s: half a second of slack (AC-5's 1 s floor).
 func TestPingPong(t *testing.T) {
-	const idle = 900 * time.Millisecond
+	const idle = 1500 * time.Millisecond
 	gap := make(chan time.Duration, 1)
 	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: idle.Milliseconds()}, func(t *testing.T, conn net.Conn) {
 		writeFrame(t, conn, &goiv1.Frame{Body: &goiv1.Frame_Ping{Ping: &goiv1.Ping{Nonce: 77}}})

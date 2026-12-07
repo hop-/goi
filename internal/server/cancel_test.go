@@ -146,7 +146,10 @@ func TestR38CancelAfterCommitReleases(t *testing.T) {
 	}
 }
 
-// A failed release is logged; the fetch still answers cancelled.
+// A failed release is logged; the fetch still answers cancelled. One
+// transport is enough: the release and its log happen in the session's
+// request handling (requests.go), above the transport, which the other
+// R-38 tests here run on every transport (019 F-014).
 func TestR38ReleaseFailureLogged(t *testing.T) {
 	inner := newBroker(t)
 	b := &commitThenWait{Broker: inner, fetched: make(chan struct{}), releaseErr: broker.ErrUnavailable}
