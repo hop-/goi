@@ -1,5 +1,14 @@
 # goi
 
+[![test](https://github.com/hop-/goi/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/hop-/goi/actions/workflows/test.yml)
+[![docker](https://github.com/hop-/goi/actions/workflows/docker.yml/badge.svg)](https://github.com/hop-/goi/actions/workflows/docker.yml)
+[![Docker Image Version](https://img.shields.io/docker/v/hovhannespalyan/goi?sort=semver&label=docker%20image)](https://hub.docker.com/r/hovhannespalyan/goi)
+[![Docker Pulls](https://img.shields.io/docker/pulls/hovhannespalyan/goi)](https://hub.docker.com/r/hovhannespalyan/goi)
+[![Latest tag](https://img.shields.io/github/v/tag/hop-/goi?sort=semver&label=release)](https://github.com/hop-/goi/tags)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hop-/goi.svg)](https://pkg.go.dev/github.com/hop-/goi/client)
+[![Go version](https://img.shields.io/github/go-mod/go-version/hop-/goi)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 goi is a lightweight message queue in a single Go binary. Producers publish
 messages to **topics**; consumers fetch them through **consumer groups** and
 acknowledge each one. Programs talk to goi over QUIC or TCP (optionally TLS)
