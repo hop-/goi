@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -35,6 +36,7 @@ type options struct {
 	tlsConfig       *tls.Config
 	caFile          string
 	insecure        bool
+	logger          *slog.Logger
 	protocolVersion uint32 // tests only: offer another version
 }
 
@@ -60,6 +62,11 @@ func WithCAFile(path string) Option { return func(o *options) { o.caFile = path 
 // certificate. Use it only for local development against a self-signed
 // server; anyone on the path can impersonate the server.
 func WithInsecureSkipVerify() Option { return func(o *options) { o.insecure = true } }
+
+// WithLogger sets the logger of the client's rare background events, such
+// as a given-up fetch answered after Shutdown's half-close, whose
+// deliveries then wait for their ack wait. The default is slog.Default.
+func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l } }
 
 // stream is what the client needs from a connection: the byte stream,
 // deadlines, a half-close and a full close.
