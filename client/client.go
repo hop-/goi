@@ -154,8 +154,14 @@ func Dial(ctx context.Context, rawURL string, opts ...Option) (*Client, error) {
 		return nil, fmt.Errorf("dial %s: %w: %w", rawURL, ErrUnavailable, err)
 	}
 	// The handshake has its own 10 s bound; ctx ending closes the stream
-	// to cut it short. That close's error adds nothing to ctx's.
-	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	// to cut it short. That close's error adds nothing to ctx's. A failed
+	// Dial waits for that close, so nothing it started outlives it (a
+	// QUIC teardown, F-022).
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		_ = s.Close()
+	})
 	w, err := wire.ClientHandshake(s, &goiv1.Hello{
 		ProtocolVersion: o.protocolVersion,
 		ClientName:      o.name,
@@ -164,6 +170,7 @@ func Dial(ctx context.Context, rawURL string, opts ...Option) (*Client, error) {
 		Compressions:    []string{wire.CompressionNone},
 	}, wire.MaxFrameBytes(defaultMaxMessageBytes))
 	if !stop() {
+		<-closed
 		return nil, fmt.Errorf("dial %s: %w", rawURL, ctx.Err())
 	}
 	if err != nil {
