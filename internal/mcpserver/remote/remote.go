@@ -155,7 +155,8 @@ func (b *Backend) startDialLocked(ctx context.Context) (*dialCall, error) {
 }
 
 // runDial runs dc's dial and records its result: the new connection, or
-// the backoff after a failure. A connection made after Close is closed.
+// the backoff after a failure. After Close the waiters fail unavailable
+// (closed), and a connection the dial still made is closed.
 func (b *Backend) runDial(ctx context.Context, dc *dialCall) {
 	c, err := b.dial(ctx)
 	dc.cancel()
@@ -163,13 +164,13 @@ func (b *Backend) runDial(ctx context.Context, dc *dialCall) {
 	b.mu.Lock()
 	b.dialing = nil
 	switch {
+	case b.closed: // whatever the Dialer returned, e.g. Close's cancel
+		orphan = c
+		dc.err = errClosed()
 	case err != nil:
 		b.backoff = min(max(2*b.backoff, minRedialBackoff), maxRedialBackoff)
 		b.next = time.Now().Add(b.backoff)
 		dc.err = wrap(fmt.Errorf("reconnecting to the goi server: %w", err))
-	case b.closed:
-		orphan = c
-		dc.err = errClosed()
 	default:
 		b.c, b.backoff, b.next = c, 0, time.Time{}
 		dc.c = c
