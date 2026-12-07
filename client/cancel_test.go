@@ -166,9 +166,11 @@ func TestR38AbandonRacesAnswer(t *testing.T) {
 		drain(conn)
 	})
 	c := dial(t, f.url)
-	// The answer removed the request from pending (as answer does) and its
-	// send on the result channel is still to come.
+	// The answer removed the request from pending (as answer does, which
+	// also counts an answer with deliveries in receiving until its call
+	// takes it, F-021) and its send on the result channel is still to come.
 	ch := make(chan result, 1)
+	c.locked(func() { c.receiving++ })
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		ch <- result{f: &goiv1.Frame{Body: &goiv1.Frame_FetchResult{FetchResult: &goiv1.FetchResult{
@@ -183,6 +185,12 @@ func TestR38AbandonRacesAnswer(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the racing answer was not released")
+	}
+	// abandon took the answer, so nothing holds the half-close.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Shutdown(ctx); err != nil {
+		t.Errorf("Shutdown = %v, want nil", err)
 	}
 }
 
