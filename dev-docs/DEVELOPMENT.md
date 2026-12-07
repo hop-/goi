@@ -22,13 +22,15 @@ go run ./examples/producer -n 5 && go run ./examples/consumer -n 5
 ## Rules
 
 - `ctx context.Context` first, never stored in a struct. Every goroutine has an exit path
-  (context, closed channel or WaitGroup) and is joined on shutdown.
+  (context, closed channel or WaitGroup) and is joined on shutdown. One exception: the MCP
+  bridge's `runDial` goroutine, which `remote.Backend.Close` cancels but doesn't wait for (see
+  [MCP.md](MCP.md#stdio-bridge-goi-mcp-internalcmdmcpgo)).
 - Check every error; wrap with `%w`; return the broker sentinels (`internal/broker/errors.go`) so
   transports map them with `errors.Is`. No panics in library code.
 - Accept interfaces, return concrete types; interfaces live where they are consumed
   (`server.Broker` in `internal/server`, `mcpserver.Backend`, `app.Listener`/`Drainer`).
-- Time in the broker comes from its `Clock`; tests use the fake clock in `internal/testutil`
-  instead of sleeping.
+- Time in the broker comes from its `Clock`; tests use the fake clock in
+  `internal/testutil/fakeclock` instead of sleeping.
 - Logging is `log/slog` with attributes (`topic`, `group`, `offset`, `session`, `remote`,
   `transport`). In `goi mcp`, stdout is the MCP channel: log to stderr only.
 - CLI conventions: `RunE`, `Error:` once, Examples in every help (see [CLI.md](CLI.md)).
@@ -63,13 +65,19 @@ protocol from the SDK. `goi version --json` reports all three.
   SIGKILL durability (`TestR12KillLosesNoAcknowledgedPublish`), SIGTERM exit 0
   (`TestSIGTERMExitsZero`), and a second SIGTERM ending a slow shutdown
   (`TestSecondSignalEndsSlowShutdown`, which builds a second binary with `-tags goi_e2e`: that tag
-  compiles `internal/cmd/slowstop_e2e.go`, which sets `testShutdownHook` (called by `runServer`,
-  `app.go`, at the end of a signal-started shutdown) to block; the hook leaves signal handling
-  alone, so only `execute`'s `context.AfterFunc(ctx, stop)` lets the second signal through; normal
-  builds never set the hook). `-short` skips the build and these tests.
-- Timing: tests wait for state, not for real time. Long polls run on a fake clock
-  (`testutil.FakeClock`; `parkClock` in `internal/server`, which can't import testutil) and tests
-  wait until the poll is parked (its timer armed) before acting.
+  compiles `internal/cmd/slowstop_e2e.go`, which sets `e2eShutdownHook` at init; `defaultSeams`
+  passes it as `seams.shutdownHook` to `runServer` (`app.go`), which calls it at the end of a
+  signal-started shutdown to block; the hook leaves signal handling alone, so only `execute`'s
+  `context.AfterFunc(ctx, stop)` lets the second signal through; normal builds have no hook).
+  `-short` skips the build and these tests.
+- Test seams are passed, not swapped: `internal/cmd` builds its tree from a `seams` struct
+  (shutdown hook, SQLite open) through `executeWith`/`newRootCmd`; tests use `runWith` and
+  `startServerWith`, so no package variable changes and `t.Parallel` stays possible.
+- Timing: tests wait for state, not for real time. Long polls run on the one fake clock,
+  `internal/testutil/fakeclock` (stdlib only, so `internal/server` tests can use it too);
+  `clk.WaitTimers(t, n)` waits until the poll is parked (its timer armed) before the test acts.
+  The client's scripted fake server reports each frame its script read (`onWire`), so client
+  tests wait for a request to be on the wire instead of sleeping.
 - Fuzz: `FuzzFrameDecode` (`internal/wire`), `FuzzSession` (`internal/server`); seeds run in
   `go test`, CI fuzzes 30 s each. Longer fuzzing and a race stress loop are manual
   (`go test -run '^$' -fuzz '^FuzzSession$' -fuzztime 5m ./internal/server`, likewise
@@ -93,19 +101,21 @@ protocol from the SDK. `goi version --json` reports all three.
 
 CI is these merge checks only; there are no scheduled runs. The Makefile targets (`lint`, `test`,
 `cover`, `proto-check`, `actionlint`) run the same commands as CI; change both together.
+`scripts/toolpins_test.go` (`TestToolPinsMatch`, part of `go test ./...`) fails when a tool
+version pinned in the Makefile (staticcheck, buf, actionlint) differs from `test.yml`'s.
 
 ## Releasing
 
-Releases are git tags `vX.Y.Z` (optional `-prerelease`). No release has been cut yet; the first
-is planned as `v0.1.0`, whose fixture is already committed.
+Releases are git tags `vX.Y.Z` (optional `-prerelease`). The first, `v0.1.0`, is published on
+Docker Hub as `hovhannespalyan/goi`; its compatibility fixture is committed.
 
 **One-time setup:** add the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a
 Docker Hub access token with Read, Write, Delete scope) under Settings → Secrets and variables →
 Actions. PR runs never use them.
 
 1. **Before tagging:** `test` is green on the release commit, and the long fuzzing and race
-   stress (TESTING.md, "Longer runs") pass locally on it. Update the README and `DOCKERHUB.md` if user-visible
-   behaviour changed.
+   stress (TESTING.md, "Longer runs") pass locally on it. Update the README and `DOCKERHUB.md`
+   if user-visible behaviour changed.
 2. **Compatibility fixture (every release, before the tag):** on the release commit, generate the
    fixture with `go run ./internal/store/sqlite/compatgen -out
    internal/store/sqlite/testdata/compat/vX.Y.Z -version vX.Y.Z`, run `TestCompatFixtures`, and
@@ -155,5 +165,5 @@ The workflow's actions are pinned to major tags; the hadolint image to a full ve
 - Compression: only `none`. One QUIC stream per connection. No metrics export.
 - The data-directory lock is a no-op (with a WARN) on platforms without flock (Windows).
 - `goi mcp` cancels requests still in flight when stdin closes (SDK behaviour).
-- No release yet; the Docker Hub publish path has not run on GitHub Actions (it needs the
-  secrets and a first tag).
+- Releases publish only `hovhannespalyan/goi` images; there are no prebuilt binaries
+  (`go install` or `make build`).

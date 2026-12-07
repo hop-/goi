@@ -53,6 +53,13 @@ func moveCursors(ctx context.Context, tx *sql.Tx, t topicRow) error {
 // at next offset nextOffset, it held at most count messages. Messages are
 // only added at the next offset and otherwise only removed, so the topic
 // now holds at most count + (its next offset - nextOffset) (F-027).
+//
+// keepCap runs after ApplyRetention's transaction commits, while
+// DeleteTopic calls forgetCap inside its own. That is safe because the
+// broker serializes both per topic under the topic's lock, so a delete
+// never lands between a pass's commit and its keepCap; and a topic
+// recreated under the same id is told apart by createdAt. A caller of the
+// Store without that lock would have to forget after commit instead.
 type capBound struct {
 	createdAt  int64 // with the id, tells a recreated topic apart
 	nextOffset int64

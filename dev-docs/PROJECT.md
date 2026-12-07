@@ -60,7 +60,7 @@ CLI on top.
 | `internal/mcpserver/remote` | `Backend` over the Go client, used by `goi mcp` |
 | `internal/payload` | Text/base64 payload encoding (R-32) shared by MCP and the CLI |
 | `internal/docs` | Embedded agent docs topics (`topics/*.md`), `Get`, `All`, generated config tables |
-| `internal/testutil` | Test certificates, free ports, fake clock |
+| `internal/testutil`, `internal/testutil/fakeclock` | Test certificates and free ports; the tests' one fake clock (a leaf package, stdlib only) |
 | `test/e2e`, `test/rules` | Real-process tests; TESTING.md rule-map check |
 | `examples/` | `producer`, `consumer`, `agent-mcp-config` |
 

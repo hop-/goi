@@ -19,7 +19,7 @@ spec (outside the repo); [TESTING.md](../TESTING.md) maps each rule to its tests
 | `types.go` | `TopicSettings`, `SettingsUpdate`, `NewMessage`, `Message`, `Delivery`, `AckItem`, `AnyAttempt`, `FetchRequest`, `NackRequest`, results, `Start`, `ResetTarget` |
 | `errors.go` | Sentinels, `Code(err)` → spec §4.5 code strings, names (`ValidateName`, `IsDLQ`, `DLQSuffix`) |
 | `auth.go` | `Action`, `Resource`, `Principal`, `WithPrincipal`, `Authorizer`, `AllowAll` |
-| `clock.go` | `Clock` (`Now`, `After`), `SystemClock`; tests use `internal/testutil` fake clock |
+| `clock.go` | `Clock` (`Now`, `After`), `SystemClock`; tests use the fake clock in `internal/testutil/fakeclock` |
 
 ## Model
 
@@ -78,6 +78,10 @@ spec (outside the repo); [TESTING.md](../TESTING.md) maps each rule to its tests
   exists before allocating state when no call holds it, so an unknown topic fails `not_found`
   without leaving state behind (fetch waits, pending ops, topic and group admin, ReplayDLQ);
   retention uses `lockTopic`.
+- One topic read per call: `acquireExisting` returns its pre-lock read (`topicRead`), and
+  `topicInfo` reuses it under the lock while the broker-wide `topicWrites` counter (bumped by
+  `UpdateTopic`, `DeleteTopic`, `PurgeTopic` via `topicWritten`) is unchanged; otherwise it reads
+  again, so a topic updated or deleted between the read and the lock is seen (`TestF026…`).
 - `ComputeGroupStats(g, counts, now)` (exported, pure) derives ack floor, pending, expired and
   lag; `GroupStats` and `goi utils stats` both use it.
 - `b.now()` truncates to milliseconds, the precision stores keep.

@@ -250,11 +250,13 @@ func (c *Client) Close() error {
 // 500 ms, so deliveries that still arrive for them are given back (R-38).
 // The client then half-closes the connection, so the server finishes the
 // requests in flight; long polls (Fetch with Wait) end early with no
-// deliveries. An abandoned fetch answered after the half-close can't be
-// given back: it is logged, and its deliveries wait for their ack wait.
-// Shutdown waits for every outstanding response, or
-// for ctx to end, then closes the connection (and, for QUIC, the QUIC
-// connection). Calls still waiting then fail with ErrClosed, and Shutdown
+// deliveries. An abandoned fetch the server never answers holds the
+// half-close for that 500 ms (releaseGrace) at most. One answered after
+// the half-close can't be given back: it is logged at Warn (WithLogger),
+// and its deliveries wait for their ack wait. Shutdown waits for every
+// outstanding response, or for ctx to end, then closes the connection
+// (and, for QUIC, the QUIC connection). Calls still waiting then fail
+// with ErrClosed, and Shutdown
 // returns ctx's error; a writer stalled on a peer that doesn't read can't
 // hold it past ctx. Otherwise Shutdown returns only the error of its own
 // close of the connection: none when the connection had already ended.
@@ -821,11 +823,10 @@ func (c *Client) writeLoop() {
 		case <-c.closeWrite:
 			writeCancels() // Cancels queued before Shutdown still go out
 			// F-028: the server finishes in-flight requests after a
-			// half-close and cuts long polls short. A failure here only
-			// means the connection is already gone.
-			// It may fail when the peer has left (a TLS close_notify);
-			// Shutdown then doesn't report the same failure from Close
-			// (F-020).
+			// half-close and cuts long polls short. A failure means the
+			// connection is already gone (a TLS close_notify to a peer
+			// that left); it is kept so Shutdown doesn't report the same
+			// failure again from Close (F-020).
 			c.halfCloseErr = c.conn.CloseWrite()
 			return
 		case <-c.readerDone:

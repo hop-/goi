@@ -15,11 +15,13 @@ make cover                                            # tests with the per-packa
 Tests use only the standard `testing` package, temporary directories,
 `STORAGE=memory` or a temporary `ROOT_DIR`, and port 0 or free ports, so
 nothing binds goi's default ports. Time-dependent broker behaviour runs on
-the fake clock in `internal/testutil` (no sleeps for deadlines, long polls
-or retention). Tests wait for state rather than real time: a long poll is
-"parked" once its fake-clock timer is armed (`waitTimers` in
-`internal/broker`, `waitParked` in `internal/server` and
-`internal/mcpserver`), and the CLI server tests wait for the listeners'
+one fake clock, `internal/testutil/fakeclock` (a leaf package that imports
+only the standard library, so the broker, server, MCP and SQLite tests all
+use it; no sleeps for deadlines, long polls or retention). Tests wait for
+state rather than real time: a long poll is "parked" once its fake-clock
+timer is armed (`clk.WaitTimers(t, n)`); the client's scripted fake server
+reports each frame its script read (`onWire`), so client tests act once a
+request is on the wire; and the CLI server tests wait for the listeners'
 "listening" log lines.
 
 ## Test layers
@@ -33,6 +35,17 @@ or retention). Tests wait for state rather than real time: a long poll is
   `internal/store/sqlite` run it. The SQLite store adds its own tests for
   the format check and migrations (R-29), the data-directory lock (R-30),
   transaction rollback, and close/reopen durability (R-12).
+- **Test seams:** `internal/cmd` tests pass a `seams` struct (the server's
+  shutdown hook, the utils commands' SQLite open) through `runWith` and
+  `startServerWith` instead of swapping package variables; with
+  `sqlite.Options.Format` the open can present today's file as the previous
+  format, so `TestUtilsVerifyNeedsUpgrade` checks that `goi utils verify`
+  reports "needs upgrade", exits 1 and changes no byte.
+- **Concurrency stress:** `TestR38ReleaseStress` (`internal/broker`) runs
+  `ReleaseDeliveries`, Fetch, Ack and expiry redelivery of the same offsets
+  together under `-race` in well under a second: no offset is handed out
+  twice per clock epoch and each final delivery count equals its attempts.
+  Stress tests in the merge checks stay at a few seconds at most.
 - **End to end:** `internal/app` runs the whole server in process over QUIC,
   TCP, TLS and MCP HTTP; `internal/mcpserver/remote` runs one MCP scenario
   through both backends (R-31); `internal/cmd` drives `goi client`,
@@ -76,6 +89,10 @@ or retention). Tests wait for state rather than real time: a long poll is
 - **Coverage gate:** every package must reach 80% statement coverage
   (`make cover`, `scripts/coverage-gate.sh`); generated `api/goi/v1`,
   `examples/*` and the `main` package are excluded.
+- **Scripts and pins (`scripts/`):** Go tests run `coverage-gate.sh`
+  through `sh` (floor, exclusions, parsing, usage errors), and
+  `TestToolPinsMatch` fails when a tool version pinned in the Makefile
+  (staticcheck, buf, actionlint) drifts from `test.yml`.
 - **Rule map check:** `test/rules` fails when a rule below has no test
   that names it, when a test names a rule that isn't listed, or when the
   table names a test that doesn't exist. Its own self-tests
@@ -93,7 +110,6 @@ the coverage gate, `buf lint` with a check that `api/goi/v1` is up to date,
 on every workflow. These merge checks are all of CI: there is no scheduled
 run. `docker.yml` builds and smoke-tests the image on `v*` tags and
 on pull requests that touch it, and on tags publishes it to Docker Hub.
-
 
 ### Longer runs
 
@@ -158,7 +174,7 @@ it.
 | R-26 | Shutdown (GoAway) | `client`: `TestGoAway`; `internal/app`: `TestTwoPhaseShutdown`, `TestWireProtocolEndToEnd`; `internal/mcpserver`: `TestDrainEndsLongPoll`; `internal/server`: `TestR26ShutdownDeadline`, `TestR26ShutdownGoAway`; `internal/wire`: `TestGoAwayFrame` |
 | R-27 | Robustness | `internal/server`: `FuzzSession`, `TestPanicIsolated`, `TestR27BadFramesCloseOnlyThatConnection`, `TestR27NonRequestFrames`, `TestR27RequestPanicIsolated`; `internal/wire`: `FuzzFrameDecode`, `TestR27DeepNestingRejected`, `TestUnknownBodyCase` |
 | R-28 | Handshake and protocol version | `client`: `TestDialBadHandshakeAnswer`, `TestUnsupportedProtocol`; `internal/server`: `TestR28HandshakeOverTheWire`; `internal/wire`: `TestR28ClientHandshake`, `TestR28ServerHandshake`, `TestR28VersionsAndCompression` |
-| R-29 | Storage format and migrations | `internal/app`: `TestSQLiteIncompatibleStore`, `TestSQLiteStoreFromRootDir`; `internal/cmd`: `TestUtilsVerifyIncompatibleFile`; `internal/store/sqlite`: `TestCompatFixtures`, `TestFormatMigration`, `TestReadMessagesChunks` |
+| R-29 | Storage format and migrations | `internal/app`: `TestSQLiteIncompatibleStore`, `TestSQLiteStoreFromRootDir`; `internal/cmd`: `TestUtilsVerifyIncompatibleFile`, `TestUtilsVerifyNeedsUpgrade`; `internal/store/sqlite`: `TestCompatFixtures`, `TestFormatMigration`, `TestReadMessagesChunks` |
 | R-30 | Data-directory lock | `internal/app`: `TestSQLiteStoreFromRootDir`; `internal/cmd`: `TestServerDefaultSQLite`, `TestUtilsLockHeld`; `internal/store/sqlite`: `TestLock` |
 | R-31 | One tool set for both MCP transports | `internal/mcpserver/remote`: `TestBackendsAgree`; `internal/mcpserver`: `TestServeIO` |
 | R-32 | Payload encoding | `internal/cmd`: `TestClientPublishFetchSettle`; `internal/mcpserver`: `TestPayloadEncoding`; `internal/payload`: `TestEncodeDecode` |
@@ -167,5 +183,5 @@ it.
 | R-35 | MCP self-description | `internal/mcpserver`: `TestDocsResources` |
 | R-36 | Bind failure exits 1 | `internal/app`: `TestBindFailureStopsOthers`; `internal/cmd`: `TestServerBindFailureExits1`; `internal/server`: `TestQUICPortReleasedOnShutdown` |
 | R-37 | `goi version` | `internal/cmd`: `TestGetVersion`, `TestVersionJSON` |
-| R-38 | Fetch cancellation (`Cancel` frame, attempt-restoring release, client cancel and late release) | `internal/broker`: `TestR38ReleaseDeliveries`, `TestR38ReleasePersistsOnEveryStore`; `internal/server`: `TestR38CancelWaitingFetch`, `TestR38CancelUnknownIgnored`, `TestR38CancelAfterCommitReleases`, `TestR38ReleaseFailureLogged`, `TestR38TrackReusedID`, `TestR38CancelRequestWaitingForSlot`, `FuzzSession`; `client`: `TestR38FetchCancelEndToEnd`, `TestR38ConsumeStopDuringLongPoll`, `TestR38LateFetchResultReleased`, `TestR38AbandonRacesAnswer`, `TestR38RequestZeroErrorIgnored`, `TestR38CancelFlushedBeforeShutdown` |
+| R-38 | Fetch cancellation (`Cancel` frame, attempt-restoring release, client cancel and late release) | `internal/broker`: `TestR38ReleaseDeliveries`, `TestR38ReleasePersistsOnEveryStore`, `TestR38ReleaseStress`; `internal/server`: `TestR38CancelWaitingFetch`, `TestR38CancelUnknownIgnored`, `TestR38CancelAfterCommitReleases`, `TestR38ReleaseFailureLogged`, `TestR38TrackReusedID`, `TestR38CancelRequestWaitingForSlot`, `FuzzSession`; `client`: `TestR38FetchCancelEndToEnd`, `TestR38ConsumeStopDuringLongPoll`, `TestR38LateFetchResultReleased`, `TestR38AbandonRacesAnswer`, `TestR38RequestZeroErrorIgnored`, `TestR38CancelFlushedBeforeShutdown`, `TestR38LateReleaseEndToEnd` |
 | R-39 | `max_bytes` on Fetch and Peek | `internal/broker`: `TestR39ByteBound`; `internal/server`: `TestR39MaxBytesOverTheWire`; `client`: `TestR39MaxBytesOptions`, `TestR39MaxBytesBoundsResults`; `internal/mcpserver/remote`: `TestBridgeOneBoundedCall`, `TestBridgeFetchBound`; `internal/cmd`: `TestMCPBridgeMaxResultBytes` |
