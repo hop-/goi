@@ -766,3 +766,62 @@ func TestCorruptHeadersFailRead(t *testing.T) {
 		t.Fatal("ReadMessages: want an error")
 	}
 }
+
+// 019 F-029: Options.Format replaces this build's format for one Open, as
+// other packages' tests use it: with NoUpgrade a file one format behind is
+// ErrNeedsUpgrade and left as it is; without it the given migration runs
+// and user_version becomes the given version. buildFormat is untouched.
+func TestOptionsFormat(t *testing.T) {
+	ctx := context.Background()
+	next := func(ran *bool) *Format {
+		return &Format{Version: FormatVersion + 1, Migrations: []Migration{{
+			From:    FormatVersion,
+			Migrate: func(context.Context, *sql.Tx) error { *ran = true; return nil },
+		}}}
+	}
+	dir := t.TempDir()
+	s, err := Open(ctx, dir, Options{Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, FileName)
+
+	var ran bool
+	if _, err := Open(ctx, dir, Options{Logger: quiet, NoUpgrade: true, NoCreate: true, Format: next(&ran)}); !errors.Is(err, ErrNeedsUpgrade) {
+		t.Fatalf("Open with NoUpgrade = %v, want ErrNeedsUpgrade", err)
+	}
+	if ran {
+		t.Error("NoUpgrade ran the migration")
+	}
+	db := rawDB(t, path)
+	if v := pragmaInt(t, db, "user_version"); v != FormatVersion {
+		t.Errorf("user_version after the NoUpgrade open = %d, want %d", v, FormatVersion)
+	}
+	db.Close()
+
+	s, err = Open(ctx, dir, Options{Logger: quiet, Format: next(&ran)})
+	if err != nil {
+		t.Fatalf("Open with the next format = %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !ran {
+		t.Error("the given migration didn't run")
+	}
+	db = rawDB(t, path)
+	if v := pragmaInt(t, db, "user_version"); v != FormatVersion+1 {
+		t.Errorf("user_version after the upgrade = %d, want %d", v, FormatVersion+1)
+	}
+	db.Close()
+	if buildFormat.Version != FormatVersion {
+		t.Errorf("buildFormat.Version = %d, want %d: Options.Format must not change it", buildFormat.Version, FormatVersion)
+	}
+	// This build's format now meets a newer file.
+	if _, err := Open(ctx, dir, Options{Logger: quiet}); !errors.Is(err, ErrIncompatibleStore) {
+		t.Errorf("Open of the upgraded file with this build's format = %v, want ErrIncompatibleStore", err)
+	}
+}

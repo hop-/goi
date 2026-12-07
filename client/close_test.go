@@ -465,6 +465,8 @@ func TestR38LateReleaseWhileClosing(t *testing.T) {
 // outstanding call still gets its answer.
 func TestR38ClosingRefusesOtherCalls(t *testing.T) {
 	answer := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(answer) }) }
 	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
 		req := readRequest(t, conn)
 		if req == nil {
@@ -474,6 +476,7 @@ func TestR38ClosingRefusesOtherCalls(t *testing.T) {
 		writeFrame(t, conn, emptyAnswer(req))
 		drain(conn)
 	})
+	t.Cleanup(release) // runs before startFake's wait, so a failed step can't hang the script
 	c := dial(t, f.url)
 	held := make(chan error, 1)
 	go func() { held <- c.PurgeTopic(context.Background(), "t") }()
@@ -493,7 +496,7 @@ func TestR38ClosingRefusesOtherCalls(t *testing.T) {
 		t.Fatalf("Shutdown returned (%v) with a call outstanding", err)
 	default:
 	}
-	close(answer)
+	release()
 	if err := <-held; err != nil {
 		t.Errorf("outstanding call = %v, want its answer", err)
 	}

@@ -13,12 +13,13 @@ import (
 )
 
 // readUntil reads frames from the client until one matches, skipping
-// keepalive pings and others; nil when the connection ends first. The
-// client's writer picks among ready frames at random, so a Cancel may
-// follow a request sent after it: a script that reads a Cancel and then
-// another request must accept either order (020 F-014), or, as every
-// script here does, wait for a request that only exists after the frame
-// it read (a give-back Nack follows the answer the script wrote).
+// keepalive pings and others; nil when the connection ends first.
+//
+// Note: the client's writer picks among ready frames at random, so a
+// Cancel may follow a request sent after it (020 F-014). A script that
+// reads a Cancel and then another request must accept either order, or
+// wait only for a request that can't exist before the frame it read, such
+// as a give-back Nack after the answer the script wrote.
 func readUntil(t *testing.T, conn net.Conn, match func(*goiv1.Frame) bool) *goiv1.Frame {
 	t.Helper()
 	for {

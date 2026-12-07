@@ -186,7 +186,10 @@ func TestF010FailStopsExpiryTimers(t *testing.T) {
 // F-010 (020 F-013): an entry that expires while Shutdown waits for it
 // releases the half-close itself. The releaseGrace timer is stopped once
 // armed, so only the expiry can end the wait; the expiry is then fired at
-// once (Reset(0)) instead of after the fetch's wait.
+// once (Reset(0)) instead of after the fetch's wait. The grace is real
+// time (500 ms): the poll stops it within milliseconds, so only a stall of
+// half a second between Shutdown arming it and the poll could let it fire
+// first, and the graceOver check would then report that.
 func TestF010ExpiryDuringShutdownReleasesHalfClose(t *testing.T) {
 	f := startFake(t, &goiv1.Welcome{IdleTimeoutMs: 60000}, func(t *testing.T, conn net.Conn) {
 		if readRequest(t, conn) == nil {
