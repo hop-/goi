@@ -14,6 +14,11 @@ AI agents use MCP (HTTP or the `goi mcp` stdio bridge), and messages live in SQL
 - **Lint**: `make lint` (build, gofmt, vet, staticcheck v0.8.2, `go mod tidy -diff`)
 - **Coverage gate**: `make cover` — every package ≥ 80% (`scripts/coverage-gate.sh`)
 - **Protobuf**: `make proto` (buf lint + generate into `api/goi/v1`), `make proto-check` (CI: no diff)
+- **CI**: merge checks only (`.github/workflows/test.yml` on PRs and pushes to `master`, plus
+  `docker.yml`); no scheduled runs. `make actionlint` lints the workflows (actionlint v1.7.12).
+  Longer fuzzing and race stress are manual:
+  `go test -run '^$' -fuzz '^FuzzFrameDecode$' -fuzztime 5m ./internal/wire` (and `^FuzzSession$`
+  in `./internal/server`), `go test -race -count=20 ./...`
 - **Run**: `go run .` (QUIC + TCP on 127.0.0.1:4554, MCP HTTP on :4555, data in `~/.goi`);
   `go run . --storage memory` for a throwaway server
 - **Config**: flag > env > default; every setting: `go run . docs config` (`internal/config/settings.go`)

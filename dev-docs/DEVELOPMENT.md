@@ -71,7 +71,10 @@ protocol from the SDK. `goi version --json` reports all three.
   (`testutil.FakeClock`; `parkClock` in `internal/server`, which can't import testutil) and tests
   wait until the poll is parked (its timer armed) before acting.
 - Fuzz: `FuzzFrameDecode` (`internal/wire`), `FuzzSession` (`internal/server`); seeds run in
-  `go test`, CI fuzzes 30 s each, `nightly.yml` 5 min each plus a `-race` stress loop.
+  `go test`, CI fuzzes 30 s each. Longer fuzzing and a race stress loop are manual
+  (`go test -run '^$' -fuzz '^FuzzSession$' -fuzztime 5m ./internal/server`, likewise
+  `FuzzFrameDecode` in `./internal/wire`; `go test -race -count=20 ./...`; see TESTING.md, "Longer
+  runs").
 - **Rule map:** every spec rule R-1–R-39 must be named by a test (`TestR<n>…` or a `// R-n`
   comment) and listed in TESTING.md's table; `test/rules` (`TestRuleMap`) fails otherwise, and
   when the table names a test that doesn't exist.
@@ -85,11 +88,11 @@ protocol from the SDK. `goi version --json` reports all three.
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
-| `test.yml` | PRs, pushes to `master`, manual | lint; `go test -race` on min and stable Go plus a `CGO_ENABLED=0` build; coverage gate; buf lint + generated code up to date; 30 s of each fuzz target |
-| `nightly.yml` | daily 03:41 UTC, manual | every fuzz target for 5 min; the suite repeated under `-race` |
+| `test.yml` | PRs, pushes to `master`, manual | actionlint (v1.7.12) on every workflow; lint; `go test -race` on min and stable Go plus a `CGO_ENABLED=0` build; coverage gate; buf lint + generated code up to date; 30 s of each fuzz target |
 | `docker.yml` | `v*` tags; manual (`workflow_dispatch` with a tag); PRs touching the image inputs | tag check, compat-fixture check (releases), hadolint, build `linux/amd64` with `VERSION`, smoke test; releases then push `hovhannespalyan/goi` multi-arch and sync `DOCKERHUB.md` |
 
-The Makefile targets run the same commands as CI; change both together.
+CI is these merge checks only; there are no scheduled runs. The Makefile targets (`lint`, `test`,
+`cover`, `proto-check`, `actionlint`) run the same commands as CI; change both together.
 
 ## Releasing
 
@@ -100,8 +103,8 @@ is planned as `v0.1.0`, whose fixture is already committed.
 Docker Hub access token with Read, Write, Delete scope) under Settings → Secrets and variables →
 Actions. PR runs never use them.
 
-1. **Before tagging:** `test` is green on the release commit, and the latest `nightly` run too
-   (or run the fuzz targets locally). Update the README and `DOCKERHUB.md` if user-visible
+1. **Before tagging:** `test` is green on the release commit, and the long fuzzing and race
+   stress (TESTING.md, "Longer runs") pass locally on it. Update the README and `DOCKERHUB.md` if user-visible
    behaviour changed.
 2. **Compatibility fixture (every release, before the tag):** on the release commit, generate the
    fixture with `go run ./internal/store/sqlite/compatgen -out

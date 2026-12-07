@@ -58,8 +58,8 @@ or retention). Tests wait for state rather than real time: a long poll is
   a redelivery, flag and connection errors.
 - **Fuzz targets:** `FuzzFrameDecode` (`internal/wire`) and `FuzzSession`
   (`internal/server`). Their seeds and committed crashers run in every
-  `go test`; CI fuzzes each for 30 s, and `nightly.yml` fuzzes every target
-  for 5 minutes and repeats the suite under `-race`.
+  `go test`; CI fuzzes each for 30 s. Longer fuzzing is a manual step (see
+  [Longer runs](#longer-runs)).
 
   ```bash
   go test -run '^$' -fuzz '^FuzzFrameDecode$' -fuzztime 30s ./internal/wire
@@ -89,9 +89,36 @@ or retention). Tests wait for state rather than real time: a long poll is
 `master`: lint (build, gofmt, vet, staticcheck, `go mod tidy -diff`),
 `go test -race ./...` on the `go.mod` Go version and the current stable Go,
 the coverage gate, `buf lint` with a check that `api/goi/v1` is up to date,
-and 30 s of each fuzz target. `nightly.yml` runs the long fuzzing and the
-stress loop. `docker.yml` builds and smoke-tests the image on `v*` tags and
+30 s of each fuzz target, and `actionlint` (pinned v1.7.12, `make actionlint`)
+on every workflow. These merge checks are all of CI: there is no scheduled
+run. `docker.yml` builds and smoke-tests the image on `v*` tags and
 on pull requests that touch it, and on tags publishes it to Docker Hub.
+
+
+### Longer runs
+
+Nothing runs the long fuzzing or a stress loop automatically. Run them by
+hand before a release, or after a change to the wire format, the session
+loop or the broker's locking:
+
+```bash
+# Each fuzz target for 5 minutes (or longer); a failing input is written to
+# the package's testdata/fuzz/ directory, so commit it as a regression seed.
+go test -run '^$' -fuzz '^FuzzFrameDecode$' -fuzztime 5m ./internal/wire
+go test -run '^$' -fuzz '^FuzzSession$' -fuzztime 5m ./internal/server
+
+# The whole suite repeated under the race detector.
+go test -race -count=20 -timeout 80m ./...
+```
+
+`go test -list '^Fuzz' ./...` lists the fuzz targets, if new ones are added.
+
+To lint the workflows with shellcheck on their `run:` scripts too, as CI's
+runners do, use actionlint's image (or install shellcheck):
+
+```bash
+docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12
+```
 
 ## Rule → test map
 

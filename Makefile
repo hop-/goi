@@ -6,8 +6,9 @@ VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null)
 STATICCHECK ?= honnef.co/go/tools/cmd/staticcheck@v0.8.2
 COVER_OUT   ?= cover.out
 BUF         ?= github.com/bufbuild/buf/cmd/buf@v1.76.0
+ACTIONLINT  ?= github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: all build test lint cover proto proto-check clean
+.PHONY: all build test lint cover actionlint proto proto-check clean
 
 all: lint test build
 
@@ -28,6 +29,11 @@ lint:
 cover:
 	$(GO) test -race -coverprofile=$(COVER_OUT) ./...
 	sh scripts/coverage-gate.sh $(COVER_OUT)
+
+# Lint every workflow in .github/workflows (CI's actionlint job). It runs
+# shellcheck on run: scripts when shellcheck is on PATH, as on CI runners.
+actionlint:
+	$(GO) run $(ACTIONLINT)
 
 # Regenerate api/goi/v1 from proto/ (buf.gen.yaml). buf is pinned and run
 # with "go run" so it stays out of go.mod; protoc-gen-go is the version in

@@ -6,10 +6,14 @@
 # - coverage: every package at or above 80% statement coverage
 #   (scripts/coverage-gate.sh; excludes api/goi/v1, examples/* and main).
 # - proto: buf lint, and buf generate reproduces the committed api/goi/v1.
-# - fuzz: each wire fuzz target for 30 s (AC-14); nightly.yml runs longer.
+# - fuzz: each wire fuzz target for 30 s (AC-14).
+# - actionlint: lints every workflow in .github/workflows (pinned).
 #
-# The same commands are the Makefile's lint, test and cover targets; change
-# both together. Longer fuzzing runs in nightly.yml.
+# These are goi's merge checks; there is no scheduled run. Longer fuzzing
+# and a race stress loop are manual steps (TESTING.md, "Longer runs").
+#
+# The same commands are the Makefile's lint, test, cover and actionlint
+# targets; change both together.
 name: test
 
 on:
@@ -30,6 +34,28 @@ env:
   COVERAGE_FLOOR: "80"
 
 jobs:
+  # Pinned, and run with "go run" so it stays out of go.mod. With no
+  # arguments actionlint lints every file in .github/workflows; the runner's
+  # preinstalled shellcheck checks the run: scripts too. The same command is
+  # the Makefile's actionlint target; change both together.
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
