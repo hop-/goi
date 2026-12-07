@@ -186,7 +186,7 @@ func TestMCPBridgeEOFAfterServerLeftTLS(t *testing.T) {
 
 	cfg := config.Default(t.TempDir())
 	cfg.URL = url
-	root := newRootCmd(&cfg)
+	root := newRootCmd(&cfg, defaultSeams())
 	var out, errOut lockedBuf
 	pr, pw := io.Pipe()
 	root.SetArgs([]string{"mcp", "--ca-file", cert.CertFile})

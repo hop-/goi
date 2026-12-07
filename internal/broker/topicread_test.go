@@ -2,6 +2,7 @@ package broker_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -134,5 +135,67 @@ func TestF026StaleReadNotReused(t *testing.T) {
 	clk.Advance(31 * time.Second)
 	if ds, err := b.Fetch(ctx, broker.FetchRequest{Topic: "t", Group: "g"}); err != nil || len(ds) != 1 {
 		t.Errorf("Fetch at 61 s = %v, %v; want the redelivery", ds, err)
+	}
+}
+
+// 019 F-038, 020 F-013: a topic deleted between a call's pre-lock read and
+// its lock fails the call not_found. The broker rereads the topic under the
+// lock (a delete counts as a topic write); the store's group read would
+// report not_found too, so this checks the outcome, and
+// TestF026StaleReadNotReused is the guard for the reread itself.
+func TestF026DeletedBetweenReadAndLock(t *testing.T) {
+	ctx := context.Background()
+	calls := map[string]func(b *broker.Broker, off int64) error{
+		"ack": func(b *broker.Broker, off int64) error {
+			_, err := b.Ack(ctx, "t", "g", broker.AnyAttempt(off))
+			return err
+		},
+		"nack": func(b *broker.Broker, off int64) error {
+			_, err := b.Nack(ctx, broker.NackRequest{Topic: "t", Group: "g", Items: broker.AnyAttempt(off)})
+			return err
+		},
+		"extend": func(b *broker.Broker, off int64) error {
+			_, err := b.Extend(ctx, "t", "g", broker.AnyAttempt(off))
+			return err
+		},
+		"release": func(b *broker.Broker, off int64) error {
+			_, _, err := b.ReleaseDeliveries(ctx, "t", "g", []broker.AckItem{{Offset: off, DeliveryCount: 1}})
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			mem := memory.New()
+			t.Cleanup(func() { _ = mem.Close() })
+			st := &afterReadStore{Store: mem}
+			b, err := broker.New(st, fakeclock.New(t0), nil, testOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.CreateTopic(ctx, "t", broker.SettingsUpdate{}); err != nil {
+				t.Fatal(err)
+			}
+			offs, err := b.Publish(ctx, "t", []broker.NewMessage{{Payload: []byte("a")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds, err := b.Fetch(ctx, broker.FetchRequest{Topic: "t", Group: "g"}); err != nil || len(ds) != 1 {
+				t.Fatalf("Fetch = %v, %v", ds, err)
+			}
+			deleted := false
+			st.arm(func() {
+				if err := b.DeleteTopic(ctx, "t"); err != nil {
+					t.Errorf("DeleteTopic = %v", err)
+				}
+				deleted = true
+			})
+			err = call(b, offs[0])
+			if !deleted {
+				t.Fatal("the delete didn't run between the read and the lock")
+			}
+			if !errors.Is(err, broker.ErrNotFound) {
+				t.Errorf("%s on a topic deleted before its lock = %v, want not_found", name, err)
+			}
+		})
 	}
 }

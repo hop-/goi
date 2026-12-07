@@ -250,6 +250,74 @@ func TestUtilsVerifyNewerFormatUnknownAndUntouched(t *testing.T) {
 	}
 }
 
+// R-29, 019 F-029: on a file of the previous storage format, which the
+// server would upgrade, goi utils verify reports that it needs an upgrade,
+// exits 1, and changes no byte of the directory. goi has one format, so
+// the test passes the store a next format (FormatVersion+1) with a
+// migration from today's, through the openSQLite seam; the migration must
+// never run.
+func TestUtilsVerifyNeedsUpgrade(t *testing.T) {
+	dir := seedStore(t)
+	before := dirBytes(t, dir)
+	var migrated bool
+	s := defaultSeams()
+	s.openSQLite = func(ctx context.Context, dir string, opts sqlite.Options) (*sqlite.Store, error) {
+		opts.Format = &sqlite.Format{Version: sqlite.FormatVersion + 1, Migrations: []sqlite.Migration{{
+			From:    sqlite.FormatVersion,
+			Migrate: func(context.Context, *sql.Tx) error { migrated = true; return nil },
+		}}}
+		return sqlite.Open(ctx, dir, opts)
+	}
+	code, out, errOut := runWith(t, context.Background(), nil, s, "utils", "verify", "-R", dir)
+	if code != 1 || !strings.Contains(out, "needs upgrade") || !strings.Contains(errOut, "verify found problems: 1") {
+		t.Fatalf("exit %d, out %q, stderr %q", code, out, errOut)
+	}
+	_, out, _ = runWith(t, context.Background(), nil, s, "utils", "verify", "-R", dir, "--format", "json")
+	var rep sqlite.VerifyReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil || rep.OK || len(rep.Problems) != 1 ||
+		!strings.Contains(rep.Problems[0], "needs upgrade") {
+		t.Fatalf("json report = %+v, %v; want one needs-upgrade problem", rep, err)
+	}
+	if migrated {
+		t.Error("verify ran the migration")
+	}
+	after := dirBytes(t, dir)
+	if len(after) != len(before) {
+		t.Errorf("files before verify %v, after %v", keys(before), keys(after))
+	}
+	for name, b := range before {
+		if string(after[name]) != string(b) {
+			t.Errorf("verify changed %s", name)
+		}
+	}
+}
+
+// dirBytes returns the contents of every file in dir by name.
+func dirBytes(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string][]byte{}
+	for _, e := range ents {
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m[e.Name()] = b
+	}
+	return m
+}
+
+func keys(m map[string][]byte) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	return ks
+}
+
 // R-30, AC-19: while a server (here, an open store) holds the directory,
 // both commands fail with the lock message and the client hint.
 func TestUtilsLockHeld(t *testing.T) {
@@ -300,14 +368,14 @@ func TestUtilsBadFormatAndHelp(t *testing.T) {
 func TestUtilsOpenWithoutUpgrade(t *testing.T) {
 	dir := seedStore(t)
 	var got []sqlite.Options
-	openSQLite = func(ctx context.Context, dir string, opts sqlite.Options) (*sqlite.Store, error) {
+	s := defaultSeams()
+	s.openSQLite = func(ctx context.Context, dir string, opts sqlite.Options) (*sqlite.Store, error) {
 		got = append(got, opts)
 		return sqlite.Open(ctx, dir, opts)
 	}
-	t.Cleanup(func() { openSQLite = sqlite.Open })
 	for _, sub := range []string{"stats", "verify"} {
 		got = nil
-		if code, _, errOut := run(t, context.Background(), nil, "utils", sub, "-R", dir); code != 0 {
+		if code, _, errOut := runWith(t, context.Background(), nil, s, "utils", sub, "-R", dir); code != 0 {
 			t.Fatalf("utils %s: exit %d, stderr %q", sub, code, errOut)
 		}
 		if len(got) != 1 || !got[0].NoUpgrade || !got[0].NoCreate {

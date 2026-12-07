@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/hop-/goi/internal/config"
+	"github.com/hop-/goi/internal/store/sqlite"
 	"github.com/spf13/cobra"
 )
 
@@ -40,9 +41,28 @@ For AI agents:
 
 Settings: flag > environment variable > default; see "goi docs config".`
 
+// seams are the command tree's test hooks, passed down explicitly rather
+// than held in package variables that tests would swap (019 F-037).
+type seams struct {
+	// shutdownHook, when not nil, runs at the end of a server shutdown
+	// that a signal (or the parent context) started, while the command is
+	// still running, as a slow last step. It does nothing to signal
+	// handling: only execute's context.AfterFunc(ctx, stop) lets a second
+	// signal end it.
+	shutdownHook func(stderr io.Writer)
+	// openSQLite opens the store for the offline utils commands.
+	openSQLite func(ctx context.Context, dir string, opts sqlite.Options) (*sqlite.Store, error)
+}
+
+// defaultSeams are the production hooks: sqlite.Open, and a shutdown hook
+// only in a goi_e2e build.
+func defaultSeams() seams {
+	return seams{shutdownHook: e2eShutdownHook, openSQLite: sqlite.Open}
+}
+
 // newRootCmd builds the command tree over cfg, the configuration loaded
 // from the environment; the commands' flags write into it.
-func newRootCmd(cfg *config.Config) *cobra.Command {
+func newRootCmd(cfg *config.Config, s seams) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "goi",
 		Short: "A lightweight QUIC and TCP message queue manager with MCP",
@@ -54,7 +74,7 @@ func newRootCmd(cfg *config.Config) *cobra.Command {
   goi client topics                   # talk to a running server`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runServer(cmd, cfg)
+			return runServer(cmd, cfg, s.shutdownHook)
 		},
 		// execute prints the error once; commands silence the usage text
 		// themselves once their arguments are valid.
@@ -62,13 +82,13 @@ func newRootCmd(cfg *config.Config) *cobra.Command {
 	}
 	config.RegisterFlags(root.Flags(), cfg, config.ScopeServer)
 	root.AddCommand(
-		newAppCmd(cfg),
+		newAppCmd(cfg, s),
 		newVersionCmd(),
 		newDocsCmd(),
 		newHealthcheckCmd(cfg),
 		newMCPCmd(cfg),
 		newClientCmd(cfg),
-		newUtilsCmd(cfg),
+		newUtilsCmd(cfg, s.openSQLite),
 	)
 	return root
 }
@@ -85,6 +105,11 @@ func Execute() {
 // the exit status, printing an error to stderr instead of exiting, so tests
 // can check it.
 func execute(ctx context.Context, args []string, env func(string) string, stdout, stderr io.Writer) int {
+	return executeWith(ctx, args, env, stdout, stderr, defaultSeams())
+}
+
+// executeWith is execute with the given seams.
+func executeWith(ctx context.Context, args []string, env func(string) string, stdout, stderr io.Writer, s seams) int {
 	cfg, err := config.Load(env)
 	if err != nil {
 		fmt.Fprintln(stderr, "Error:", err)
@@ -98,7 +123,7 @@ func execute(ctx context.Context, args []string, env func(string) string, stdout
 	// slow shutdown terminates the process instead of being swallowed.
 	context.AfterFunc(ctx, stop)
 
-	root := newRootCmd(&cfg)
+	root := newRootCmd(&cfg, s)
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)

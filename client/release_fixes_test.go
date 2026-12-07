@@ -482,7 +482,7 @@ func TestF020CloseNotifyFailureAfterHalfClose(t *testing.T) {
 			cs, ss := net.Pipe()
 			defer ss.Close()
 			go drain(ss)
-			c := newClient(&halfCloseErrStream{Conn: cs, cwErr: notify, closeErr: tc.closeErr}, &goiv1.Welcome{IdleTimeoutMs: 60000})
+			c := newClient(&halfCloseErrStream{Conn: cs, cwErr: notify, closeErr: tc.closeErr}, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
 			err := c.Close()
 			if tc.want == nil && err != nil {
 				t.Errorf("Close = %v, want nil", err)

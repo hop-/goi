@@ -14,7 +14,7 @@ import (
 
 // FormatVersion is the storage format this build reads and writes, kept
 // in PRAGMA user_version (R-29). Change it only with a migration from the
-// previous version (migrations) and a new compatibility fixture.
+// previous version (buildFormat's Migrations) and a new compatibility fixture.
 const FormatVersion = 1
 
 // ApplicationID marks a goi database in PRAGMA application_id ("goi!").
@@ -33,27 +33,35 @@ var ErrNeedsUpgrade = errors.New("goi database needs upgrade")
 // directory holds no goi database yet.
 var ErrNoDatabase = errors.New("no goi database")
 
-// migration upgrades the database from format version from to from+1. It
-// runs inside the open's write transaction; user_version is set after it.
-type migration struct {
-	from    int
-	migrate func(ctx context.Context, tx *sql.Tx) error
+// Format is a storage format: its version and the migrations that reach
+// it from earlier versions. Open checks against this build's format
+// (FormatVersion; format 1 is the first, so there are no migrations yet)
+// unless Options.Format names another. That lets tests of the code around
+// Open, such as goi utils verify, meet a previous-format file before the
+// first real migration exists (019 F-029).
+type Format struct {
+	Version    int
+	Migrations []Migration
 }
 
-// migrations are the registered upgrades, keyed by the version they start
-// from. Format 1 is the first, so there are none yet.
-var migrations []migration
+// Migration upgrades the database from format version From to From+1. It
+// runs inside the open's write transaction; user_version is set after it.
+type Migration struct {
+	From    int
+	Migrate func(ctx context.Context, tx *sql.Tx) error
+}
 
-// currentFormat is FormatVersion; tests raise it to exercise migrations.
-var currentFormat = FormatVersion
+// buildFormat is this build's format: a new version adds its migration
+// here. The package's own tests swap it.
+var buildFormat = Format{Version: FormatVersion}
 
-func findMigration(from int) (migration, bool) {
-	for _, m := range migrations {
-		if m.from == from {
+func (f Format) migration(from int) (Migration, bool) {
+	for _, m := range f.Migrations {
+		if m.From == from {
 			return m, true
 		}
 	}
-	return migration{}, false
+	return Migration{}, false
 }
 
 // probeDSN is the connection string of the format check: the pragmas of
@@ -84,7 +92,8 @@ func probeDSN(path string, readOnly bool) string {
 // ErrNoDatabase instead; with noUpgrade, a file a migration would upgrade
 // is ErrNeedsUpgrade. With both, the check is read-only and never changes
 // the file.
-func checkFormat(ctx context.Context, path string, noCreate, noUpgrade bool, log *slog.Logger) (err error) {
+func checkFormat(ctx context.Context, path string, f Format, noCreate, noUpgrade bool, log *slog.Logger) (err error) {
+	currentFormat := f.Version
 	db, err := sql.Open("sqlite", probeDSN(path, noCreate && noUpgrade))
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", path, err)
@@ -131,7 +140,7 @@ func checkFormat(ctx context.Context, path string, noCreate, noUpgrade bool, log
 		return fmt.Errorf("%w: %s was created by a newer goi (storage format %d; this goi reads format %d); upgrade goi",
 			ErrIncompatibleStore, path, version, currentFormat)
 	default:
-		m, ok := findMigration(version)
+		m, ok := f.migration(version)
 		if !ok || version != currentFormat-1 {
 			return fmt.Errorf("%w: %s has storage format %d, which this goi (format %d) cannot upgrade; use the goi release that wrote it, or move the file away",
 				ErrIncompatibleStore, path, version, currentFormat)
@@ -140,7 +149,7 @@ func checkFormat(ctx context.Context, path string, noCreate, noUpgrade bool, log
 			return fmt.Errorf("%w: %s has storage format %d; this goi upgrades it to format %d when the server opens it",
 				ErrNeedsUpgrade, path, version, currentFormat)
 		}
-		if err := m.migrate(ctx, tx); err != nil {
+		if err := m.Migrate(ctx, tx); err != nil {
 			return fmt.Errorf("upgrading %s from storage format %d to %d: %w", path, version, currentFormat, err)
 		}
 		defer func() {

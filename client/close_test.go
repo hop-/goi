@@ -79,7 +79,7 @@ func TestShutdownStalledWriterHonoursCtx(t *testing.T) {
 			cs, ss := net.Pipe()
 			defer ss.Close() // never read
 			st := &stallStream{Conn: cs, writing: make(chan struct{})}
-			c := newClientLog(st, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
+			c := newClient(st, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
 			var wg sync.WaitGroup
 			defer wg.Wait()
 			for range tc.requests {
@@ -558,7 +558,7 @@ func (s *closeErrStream) Close() error {
 func TestF040CloseErrorOwnershipAndOrder(t *testing.T) {
 	cs, ss := net.Pipe()
 	s := &closeErrStream{Conn: cs}
-	c := newClient(s, &goiv1.Welcome{IdleTimeoutMs: 60000})
+	c := newClient(s, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
 	failedFirst := make(chan bool, 1)
 	s.onClose = func() {
 		var failed bool
@@ -598,7 +598,7 @@ func TestF040OwnCloseErrorReported(t *testing.T) {
 	cs, ss := net.Pipe()
 	defer ss.Close()
 	go drain(ss)
-	c := newClient(&closeErrStream{Conn: cs}, &goiv1.Welcome{IdleTimeoutMs: 60000})
+	c := newClient(&closeErrStream{Conn: cs}, &goiv1.Welcome{IdleTimeoutMs: 60000}, nil)
 	if err := c.Close(); err == nil || !strings.Contains(err.Error(), "close_notify failed") {
 		t.Errorf("Close = %v, want its own close error", err)
 	}

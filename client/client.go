@@ -90,9 +90,12 @@ type Client struct {
 	halfClosed bool          // handedOff is closed: nothing more is sent
 	graceOver  bool          // Shutdown stopped waiting for abandoned fetches' answers
 	grace      *time.Timer   // ends Shutdown's wait for abandoned fetches (releaseGrace); nil until armed
-	lateGrace  time.Duration // abandonedGrace; tests shorten it before any call
-	log        *slog.Logger
-	lastRead   atomic.Int64 // unix nanoseconds of the last frame read
+	// lateGrace is abandonedGrace. It is a field, not the constant, only so
+	// tests can shorten it on one client before any call; a package
+	// variable would be shared by every client and test (020 F-009).
+	lateGrace time.Duration
+	log       *slog.Logger
+	lastRead  atomic.Int64 // unix nanoseconds of the last frame read
 
 	closeWrite chan struct{} // closed by Shutdown: half-close and stop writing
 	readerDone chan struct{} // closed when the connection has ended
@@ -182,16 +185,12 @@ func Dial(ctx context.Context, rawURL string, opts ...Option) (*Client, error) {
 		}
 		return nil, errors.Join(err, s.Close())
 	}
-	return newClientLog(s, w, o.logger), nil
+	return newClient(s, w, o.logger), nil
 }
 
 // newClient starts the reader and writer of a connection after the
-// handshake, logging to slog.Default.
-func newClient(s stream, w *goiv1.Welcome) *Client { return newClientLog(s, w, nil) }
-
-// newClientLog is newClient with the logger of WithLogger (nil:
-// slog.Default).
-func newClientLog(s stream, w *goiv1.Welcome, log *slog.Logger) *Client {
+// handshake, logging to log (WithLogger; nil: slog.Default).
+func newClient(s stream, w *goiv1.Welcome, log *slog.Logger) *Client {
 	if log == nil {
 		log = slog.Default()
 	}

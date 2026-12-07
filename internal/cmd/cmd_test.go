@@ -28,6 +28,12 @@ import (
 // given) and returns the exit code, stdout and stderr.
 func run(t *testing.T, ctx context.Context, env map[string]string, args ...string) (int, string, string) {
 	t.Helper()
+	return runWith(t, ctx, env, defaultSeams(), args...)
+}
+
+// runWith is run with the given seams.
+func runWith(t *testing.T, ctx context.Context, env map[string]string, s seams, args ...string) (int, string, string) {
+	t.Helper()
 	if env == nil {
 		env = map[string]string{}
 	}
@@ -35,7 +41,7 @@ func run(t *testing.T, ctx context.Context, env map[string]string, args ...strin
 		env["HOME"] = t.TempDir()
 	}
 	var out, errOut bytes.Buffer
-	code := execute(ctx, args, func(k string) string { return env[k] }, &out, &errOut)
+	code := executeWith(ctx, args, func(k string) string { return env[k] }, &out, &errOut, s)
 	return code, out.String(), errOut.String()
 }
 
@@ -220,11 +226,17 @@ type serverResult struct {
 // server exits first or isn't ready within 10 s.
 func startServer(t *testing.T, ctx context.Context, env map[string]string, ready []string, args ...string) <-chan serverResult {
 	t.Helper()
+	return startServerWith(t, ctx, env, defaultSeams(), ready, args...)
+}
+
+// startServerWith is startServer with the given seams.
+func startServerWith(t *testing.T, ctx context.Context, env map[string]string, s seams, ready []string, args ...string) <-chan serverResult {
+	t.Helper()
 	logs := &syncBuffer{}
 	res := make(chan serverResult, 1)
 	go func() {
 		var out bytes.Buffer
-		code := execute(ctx, args, func(k string) string { return env[k] }, &out, logs)
+		code := executeWith(ctx, args, func(k string) string { return env[k] }, &out, logs, s)
 		res <- serverResult{code, logs.String()}
 	}()
 	deadline := time.Now().Add(10 * time.Second)
@@ -472,7 +484,7 @@ func TestHealthClient(t *testing.T) {
 // completion commands are skipped.
 func TestHelpTexts(t *testing.T) {
 	cfg := config.Default(t.TempDir())
-	root := newRootCmd(&cfg)
+	root := newRootCmd(&cfg, defaultSeams())
 	if !strings.Contains(root.Long, "For AI agents") || !strings.Contains(root.Long, "goi docs") {
 		t.Error("root Long lacks the For AI agents paragraph")
 	}
@@ -516,23 +528,23 @@ func TestHelpFlagExits0(t *testing.T) {
 	}
 }
 
-// testShutdownHook runs at the end of a server shutdown that the context
+// The shutdown hook runs at the end of a server shutdown that the context
 // (a signal) started, and not when the server fails to start; it never
-// touches signal handling (F-072's e2e test relies on that).
-// It sets a package variable: no test in this package may call t.Parallel.
+// touches signal handling (F-072's e2e test relies on that). The hook is
+// passed in as a seam, so no package variable changes (019 F-037).
 func TestShutdownHookRunsOnlyAfterStop(t *testing.T) {
 	var mu sync.Mutex
 	ran := 0
-	testShutdownHook = func(io.Writer) { mu.Lock(); ran++; mu.Unlock() }
-	t.Cleanup(func() { testShutdownHook = nil })
+	s := defaultSeams()
+	s.shutdownHook = func(io.Writer) { mu.Lock(); ran++; mu.Unlock() }
 	hookRuns := func() int { mu.Lock(); defer mu.Unlock(); return ran }
 
-	if code, _, _ := run(t, context.Background(), serverEnv(t), "app", "--tcp=false", "--quic=false"); code != 1 || hookRuns() != 0 {
+	if code, _, _ := runWith(t, context.Background(), serverEnv(t), s, "app", "--tcp=false", "--quic=false"); code != 1 || hookRuns() != 0 {
 		t.Fatalf("exit %d, hook ran %d times; want 1 and no hook for a server that never started", code, hookRuns())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	res := startServer(t, ctx, serverEnv(t), []string{"transport=tcp"}, "app", "--quic=false")
+	res := startServerWith(t, ctx, serverEnv(t), s, []string{"transport=tcp"}, "app", "--quic=false")
 	cancel()
 	select {
 	case r := <-res:

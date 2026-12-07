@@ -196,11 +196,11 @@ func TestReadMessagesChunks(t *testing.T) {
 
 // withFormat raises the current format to v for one test, with migs as
 // the registered migrations.
-func withFormat(t *testing.T, v int, migs ...migration) {
+func withFormat(t *testing.T, v int, migs ...Migration) {
 	t.Helper()
-	oldV, oldM := currentFormat, migrations
-	currentFormat, migrations = v, migs
-	t.Cleanup(func() { currentFormat, migrations = oldV, oldM })
+	old := buildFormat
+	buildFormat = Format{Version: v, Migrations: migs}
+	t.Cleanup(func() { buildFormat = old })
 }
 
 func TestFormatNewFileIsMarked(t *testing.T) {
@@ -372,7 +372,7 @@ func TestFormatMigration(t *testing.T) {
 	t.Run("failing migration changes nothing", func(t *testing.T) {
 		dir := formatOneDir(t)
 		path := filepath.Join(dir, FileName)
-		withFormat(t, 2, migration{from: 1, migrate: func(ctx context.Context, tx *sql.Tx) error {
+		withFormat(t, 2, Migration{From: 1, Migrate: func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "CREATE TABLE half_done (x INTEGER)"); err != nil {
 				return err
 			}
@@ -397,7 +397,7 @@ func TestFormatMigration(t *testing.T) {
 		dir := formatOneDir(t)
 		path := filepath.Join(dir, FileName)
 		var sawVersion int64 = -1
-		withFormat(t, 2, migration{from: 1, migrate: func(ctx context.Context, tx *sql.Tx) error {
+		withFormat(t, 2, Migration{From: 1, Migrate: func(ctx context.Context, tx *sql.Tx) error {
 			// user_version is set after the migration.
 			if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&sawVersion); err != nil {
 				return err
@@ -440,7 +440,7 @@ func TestFormatMigration(t *testing.T) {
 	t.Run("two versions behind is too old", func(t *testing.T) {
 		dir := formatOneDir(t)
 		path := filepath.Join(dir, FileName)
-		withFormat(t, 3, migration{from: 1, migrate: func(context.Context, *sql.Tx) error { return nil }})
+		withFormat(t, 3, Migration{From: 1, Migrate: func(context.Context, *sql.Tx) error { return nil }})
 		exec(t, rawDB(t, path), "PRAGMA user_version = 1")
 		_, err := Open(ctx, dir, Options{Logger: quiet})
 		if !errors.Is(err, ErrIncompatibleStore) || !strings.Contains(err.Error(), "storage format 1") {
