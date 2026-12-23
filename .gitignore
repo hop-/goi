@@ -3,6 +3,8 @@
 __debug_bin
 build
 bin
+goi
+goi.exe
 *.db
 # Storage compat fixtures are committed databases.
 !internal/store/sqlite/testdata/compat/**/*.db
